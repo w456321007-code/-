@@ -90,6 +90,17 @@ export default function MeetingRoom({ session, onLeave }) {
   const [toasts, setToasts] = useState([]);
 
   const notesDebounceRef = useRef(null);
+  const leftGuardRef = useRef(false);
+
+  const leaveOnceWithAlert = useCallback(
+    (msg) => {
+      if (leftGuardRef.current) return;
+      leftGuardRef.current = true;
+      if (msg) window.alert(msg);
+      onLeave();
+    },
+    [onLeave],
+  );
 
   const pushToast = useCallback((message, type = 'info') => {
     const id = `${Date.now()}-${Math.random()}`;
@@ -164,8 +175,7 @@ export default function MeetingRoom({ session, onLeave }) {
     s.on('disconnect', () => setConnected(false));
     s.on('connect_error', (err) => {
       if (err.message === 'KICKED') {
-        window.alert('您已被主持人移出此會議室。');
-        onLeave();
+        leaveOnceWithAlert('您已被主持人移出此會議室。');
         return;
       }
       if (err.message === 'AUTH_INVALID' || err.message === 'ROOM_NOT_FOUND') {
@@ -349,15 +359,15 @@ export default function MeetingRoom({ session, onLeave }) {
     });
 
     s.on('room:closed', ({ by }) => {
-      if (by !== `[${me.department}] ${me.name}`) {
-        window.alert(`主持人 ${by} 已結束並刪除此會議室，所有暫存檔案已清除。`);
-      }
-      onLeave();
+      const msg =
+        by !== `[${me.department}] ${me.name}`
+          ? `主持人 ${by} 已結束並刪除此會議室，所有暫存檔案已清除。`
+          : '';
+      leaveOnceWithAlert(msg);
     });
 
     s.on('room:kicked', ({ by }) => {
-      window.alert(`您已被主持人 ${by} 移出此會議室。`);
-      onLeave();
+      leaveOnceWithAlert(`您已被主持人 ${by} 移出此會議室。`);
     });
 
     s.on('participant:kicked', ({ department: dep, name: targetName, by, kickedList: nextList }) => {
@@ -375,7 +385,7 @@ export default function MeetingRoom({ session, onLeave }) {
     return () => {
       s.disconnect();
     };
-  }, [token, onLeave, pushToast]);
+  }, [token, onLeave, leaveOnceWithAlert, pushToast]);
 
   const handleToggleHand = useCallback(() => {
     setHandRaised((prev) => {

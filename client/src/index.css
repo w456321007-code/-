@@ -903,6 +903,9 @@ button {
   padding: 20px;
   background: var(--bg-canvas);
 }
+.stage-viewport.embed-mode {
+  padding: 8px;
+}
 
 .empty-doc-state {
   margin: auto;

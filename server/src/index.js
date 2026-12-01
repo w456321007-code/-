@@ -532,7 +532,11 @@ app.post(
       uploadedByDepartment: req.session.department,
       uploadedByName: req.session.name,
     });
-    updateRoomActiveDocument(code, doc.id, 1);
+    const roomForSync = getRoomByCode(code);
+    const shouldSwitchActive = !roomForSync?.host_sync_only || req.session.role === 'host';
+    if (shouldSwitchActive) {
+      updateRoomActiveDocument(code, doc.id, 1);
+    }
 
     const payload = {
       id: doc.id,
@@ -546,8 +550,8 @@ app.post(
     };
     io.to(code).emit('document:added', {
       document: payload,
-      activeDocumentId: doc.id,
-      currentPage: 1,
+      activeDocumentId: shouldSwitchActive ? doc.id : undefined,
+      currentPage: shouldSwitchActive ? 1 : undefined,
     });
 
     return res.status(201).json({ document: payload, convertedFromOffice });
@@ -565,9 +569,9 @@ function parseCloudEmbedUrl(rawUrl) {
   const host = parsed.hostname.toLowerCase();
   const pathname = parsed.pathname;
 
-  // Google Docs / Sheets / Slides
+  // Google Docs / Sheets / Slides (supports multi-account /u/0/, /u/1/ paths)
   if (host === 'docs.google.com') {
-    const docMatch = pathname.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+    const docMatch = pathname.match(/\/document\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
     if (docMatch) {
       return {
         embedUrl: `https://docs.google.com/document/d/${docMatch[1]}/edit`,
@@ -575,7 +579,7 @@ function parseCloudEmbedUrl(rawUrl) {
         defaultTitle: 'Google 文件共編',
       };
     }
-    const sheetMatch = pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    const sheetMatch = pathname.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
     if (sheetMatch) {
       const hash = parsed.hash && /^#gid=\d+$/.test(parsed.hash) ? parsed.hash : '';
       return {
@@ -584,7 +588,7 @@ function parseCloudEmbedUrl(rawUrl) {
         defaultTitle: 'Google 試算表共編',
       };
     }
-    const slideMatch = pathname.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/);
+    const slideMatch = pathname.match(/\/presentation\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
     if (slideMatch) {
       const hash = parsed.hash && /^#slide=[\w.-]+$/.test(parsed.hash) ? parsed.hash : '';
       return {
@@ -595,9 +599,9 @@ function parseCloudEmbedUrl(rawUrl) {
     }
   }
 
-  // Google Drive file preview
+  // Google Drive file preview (supports /file/u/1/d/...)
   if (host === 'drive.google.com') {
-    const fileMatch = pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    const fileMatch = pathname.match(/\/file\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
     const idParam = parsed.searchParams.get('id');
     const fileId = fileMatch?.[1] || (idParam && /^[a-zA-Z0-9_-]+$/.test(idParam) ? idParam : '');
     if (fileId) {
@@ -650,7 +654,12 @@ app.post('/api/rooms/:code/documents/link', requireRoomAuth, (req, res) => {
     uploadedByDepartment: req.session.department,
     uploadedByName: req.session.name,
   });
-  updateRoomActiveDocument(code, doc.id, 1);
+
+  const roomForSync = getRoomByCode(code);
+  const shouldSwitchActive = !roomForSync?.host_sync_only || req.session.role === 'host';
+  if (shouldSwitchActive) {
+    updateRoomActiveDocument(code, doc.id, 1);
+  }
 
   const payload = {
     id: doc.id,
@@ -665,8 +674,8 @@ app.post('/api/rooms/:code/documents/link', requireRoomAuth, (req, res) => {
   };
   io.to(code).emit('document:added', {
     document: payload,
-    activeDocumentId: doc.id,
-    currentPage: 1,
+    activeDocumentId: shouldSwitchActive ? doc.id : undefined,
+    currentPage: shouldSwitchActive ? 1 : undefined,
   });
 
   return res.status(201).json({ document: payload });

@@ -57,9 +57,12 @@ function detectCloudLinkPreview(rawUrl) {
     if (u.protocol !== 'https:') return null;
     const host = u.hostname.toLowerCase();
     if (host === 'docs.google.com') {
-      if (u.pathname.includes('/document/d/')) return { label: '偵測到：Google 文件（Word 共編）', color: '#2563eb' };
-      if (u.pathname.includes('/spreadsheets/d/')) return { label: '偵測到：Google 試算表（Excel 共編）', color: '#15803d' };
-      if (u.pathname.includes('/presentation/d/')) return { label: '偵測到：Google 簡報（PPT 共編）', color: '#b45309' };
+      if (/\/document\/(?:u\/\d+\/)?d\//.test(u.pathname))
+        return { label: '偵測到：Google 文件（Word 共編）', color: '#2563eb' };
+      if (/\/spreadsheets\/(?:u\/\d+\/)?d\//.test(u.pathname))
+        return { label: '偵測到：Google 試算表（Excel 共編）', color: '#15803d' };
+      if (/\/presentation\/(?:u\/\d+\/)?d\//.test(u.pathname))
+        return { label: '偵測到：Google 簡報（PPT 共編）', color: '#b45309' };
     }
     if (host === 'drive.google.com') return { label: '偵測到：Google 雲端硬碟檔案', color: '#0f5c5c' };
     if (
@@ -1702,29 +1705,31 @@ export default function DocumentStage({
               </>
             )}
 
-            <button
-              type="button"
-              className={`btn btn-sm ${followSync ? 'btn-soft' : ''}`}
-              onClick={() => {
-                setFollowSync((prev) => {
-                  const next = !prev;
-                  if (next) setLocalPage(syncedPage || 1);
-                  return next;
-                });
-              }}
-              title={
-                hostSyncOnly && !isHost
-                  ? '開啟時跟隨主持人頁碼；關閉可先自行瀏覽其他頁'
-                  : '開啟時全員同步翻頁與旋轉；關閉可先自行瀏覽其他頁'
-              }
-            >
-              {followSync ? <Link2 size={14} /> : <Link2Off size={14} />}
-              {followSync
-                ? hostSyncOnly && !isHost
-                  ? '跟隨主持人中'
-                  : '全員同步中'
-                : `獨立瀏覽（同步第 ${syncedPage} 頁）`}
-            </button>
+            {!isCloudEmbed && (
+              <button
+                type="button"
+                className={`btn btn-sm ${followSync ? 'btn-soft' : ''}`}
+                onClick={() => {
+                  setFollowSync((prev) => {
+                    const next = !prev;
+                    if (next) setLocalPage(syncedPage || 1);
+                    return next;
+                  });
+                }}
+                title={
+                  hostSyncOnly && !isHost
+                    ? '開啟時跟隨主持人頁碼；關閉可先自行瀏覽其他頁'
+                    : '開啟時全員同步翻頁與旋轉；關閉可先自行瀏覽其他頁'
+                }
+              >
+                {followSync ? <Link2 size={14} /> : <Link2Off size={14} />}
+                {followSync
+                  ? hostSyncOnly && !isHost
+                    ? '跟隨主持人中'
+                    : '全員同步中'
+                  : `獨立瀏覽（同步第 ${syncedPage} 頁）`}
+              </button>
+            )}
 
             {isHost ? (
               <button
@@ -1734,7 +1739,7 @@ export default function DocumentStage({
                 onClick={() =>
                   socket?.emit('room:host-sync-only', { hostSyncOnly: !hostSyncOnly })
                 }
-                title="鎖定後僅主持人可帶領全員翻頁與旋轉，其他成員仍可自行獨立瀏覽"
+                title="鎖定後僅主持人可帶領全員翻頁與切換文件，其他成員仍可自行獨立瀏覽"
               >
                 {hostSyncOnly ? <Lock size={13} /> : <Unlock size={13} />}
                 {hostSyncOnly ? '僅主持人控頁' : '全員皆可控頁'}
@@ -1804,7 +1809,12 @@ export default function DocumentStage({
         </div>
       )}
 
-      <div ref={viewportRef} className="stage-viewport">
+      <div
+        ref={viewportRef}
+        className={`stage-viewport ${
+          stageMode === 'document' && (isCloudEmbed || isSpreadsheet) ? 'embed-mode' : ''
+        }`}
+      >
         {stageMode === 'notes' ? (
           <div className="notes-workspace">
             <div className="notes-header">

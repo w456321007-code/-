@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   FileSpreadsheet,
@@ -54,6 +54,11 @@ const EMBED_META = {
 export default function CloudEmbedViewer({ doc }) {
   const [viewMode, setViewMode] = useState('edit'); // 'edit' | 'minimal' | 'present'
   const [reloadNonce, setReloadNonce] = useState(0);
+
+  useEffect(() => {
+    setViewMode('edit');
+    setReloadNonce(0);
+  }, [doc.id]);
 
   const meta = EMBED_META[doc.mime_type] || EMBED_META['embed/google-drive'];
   const Icon = meta.Icon;
