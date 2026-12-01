@@ -1125,6 +1125,12 @@ button {
   text-overflow: ellipsis;
   vertical-align: middle;
 }
+.excel-table.is-dragging,
+.excel-table.is-dragging td,
+.excel-table.is-dragging th {
+  user-select: none;
+  -webkit-user-select: none;
+}
 .excel-table td {
   cursor: pointer;
 }
@@ -1141,6 +1147,15 @@ button {
   font-size: 11.5px;
   font-weight: 600;
   text-align: center;
+  cursor: pointer;
+  user-select: none;
+}
+.excel-col-head:hover {
+  background: #e5e0d5;
+}
+.excel-col-head.active {
+  background: var(--accent) !important;
+  color: #ffffff !important;
 }
 .excel-corner {
   position: sticky;
@@ -1152,36 +1167,78 @@ button {
   font-family: var(--font-mono);
   font-size: 11px;
   text-align: center;
-  min-width: 42px;
+  min-width: 44px;
 }
 .excel-row-head {
   position: sticky;
   left: 0;
   z-index: 3;
   background: #f7f5f0;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
+  font-weight: 600;
   text-align: center;
-  min-width: 42px;
-  cursor: default !important;
+  min-width: 44px;
+  cursor: pointer !important;
+  user-select: none;
+}
+.excel-row-head:hover {
+  background: #e5e0d5 !important;
+}
+.excel-row-head.active {
+  background: var(--accent) !important;
+  color: #ffffff !important;
 }
 .excel-num {
   text-align: right;
   font-variant-numeric: tabular-nums;
   font-family: var(--font-mono);
 }
-.excel-row-focused td {
-  background: #eef7f6;
+/* Persistent color highlights (marked for discussion) */
+.excel-mark-yellow {
+  background: #fef08a !important;
 }
-.excel-cell-focused {
-  background: #d3ece9 !important;
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  font-weight: 600;
+.excel-mark-green {
+  background: #bbf7d0 !important;
+}
+.excel-mark-red {
+  background: #fecaca !important;
+}
+/* Live meeting focus highlight (high-contrast so everyone immediately sees the row & cell) */
+.excel-row-guide td:not(.excel-row-head) {
+  background: rgba(15, 92, 92, 0.1);
+}
+.excel-col-guide {
+  background: rgba(15, 92, 92, 0.1);
+}
+.excel-cell-selected {
+  background: #fde047 !important;
+  color: #111827 !important;
+  font-weight: 700;
+  box-shadow: inset 0 0 0 2px #b45309;
+}
+.excel-cell-primary {
+  background: #facc15 !important;
+  color: #111827 !important;
+  font-weight: 700;
+  box-shadow: inset 0 0 0 2.5px #0f5c5c;
 }
 .excel-cell-match {
+  box-shadow: inset 0 0 0 2px #d97706;
   background: #fef3c7 !important;
+}
+.excel-focus-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #fef08a;
+  border: 1.5px solid #ca8a04;
+  color: #713f12;
+  font-size: 12px;
+  font-weight: 700;
 }
 .excel-statusbar {
   flex-shrink: 0;

@@ -919,20 +919,26 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Real-time Excel cell/row highlight sync
-  socket.on('sheet:highlight', ({ documentId, sheetIndex, row, col, cellRef }) => {
-    if (!documentId) return;
-    io.to(roomCode).emit('sheet:highlighted', {
-      socketId: socket.id,
-      documentId,
-      sheetIndex: Number(sheetIndex || 1),
-      row: Number(row),
-      col: Number(col),
-      cellRef: String(cellRef || ''),
-      by: `[${department}] ${name}`,
-      color,
-    });
-  });
+  // Real-time Excel cell/row/column/range highlight sync
+  socket.on(
+    'sheet:highlight',
+    ({ documentId, sheetIndex, mode = 'cell', startRow, startCol, endRow, endCol, label }) => {
+      if (!documentId) return;
+      io.to(roomCode).emit('sheet:highlighted', {
+        socketId: socket.id,
+        documentId,
+        sheetIndex: Number(sheetIndex || 1),
+        mode,
+        startRow: startRow !== undefined ? Number(startRow) : null,
+        startCol: startCol !== undefined ? Number(startCol) : null,
+        endRow: endRow !== undefined ? Number(endRow) : null,
+        endCol: endCol !== undefined ? Number(endCol) : null,
+        label: String(label || ''),
+        by: `[${department}] ${name}`,
+        color,
+      });
+    },
+  );
 
   // Collaborative shared notes
   socket.on('notes:update', ({ notes }) => {

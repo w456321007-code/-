@@ -1555,6 +1555,7 @@ export default function DocumentStage({
             doc={activeDoc}
             token={token}
             socket={socket}
+            annotations={pageAnnotations}
             activeSheetIndex={displayedPage}
             onSheetChange={goToPage}
             onSheetCount={setNumPages}

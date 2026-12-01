@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Download, Search, Sheet } from 'lucide-react';
+import { Download, Highlighter, Search, Sheet, Trash2, X } from 'lucide-react';
 import { documentFileUrl } from '../utils/api.js';
 
 const MAX_ROWS = 800;
@@ -27,8 +27,8 @@ function parseSheetGrid(ws) {
   const colCount = Math.min(range.e.c - range.s.c + 1, MAX_COLS);
   const truncated = totalRows > MAX_ROWS || range.e.c - range.s.c + 1 > MAX_COLS;
 
-  const merges = new Map(); // "r:c" -> { rowSpan, colSpan }
-  const skip = new Set(); // "r:c" covered by a merge
+  const merges = new Map();
+  const skip = new Set();
   for (const m of ws['!merges'] || []) {
     const r0 = m.s.r - range.s.r;
     const c0 = m.s.c - range.s.c;
@@ -63,10 +63,30 @@ function parseSheetGrid(ws) {
   return { rows, colCount, totalRows, truncated, merges, skip };
 }
 
+function selectionCovers(sel, r, c) {
+  if (!sel || sel.mode === 'clear') return false;
+  if (sel.mode === 'row') {
+    const rMin = Math.min(sel.startRow, sel.endRow ?? sel.startRow);
+    const rMax = Math.max(sel.startRow, sel.endRow ?? sel.startRow);
+    return r >= rMin && r <= rMax;
+  }
+  if (sel.mode === 'col') {
+    const cMin = Math.min(sel.startCol, sel.endCol ?? sel.startCol);
+    const cMax = Math.max(sel.startCol, sel.endCol ?? sel.startCol);
+    return c >= cMin && c <= cMax;
+  }
+  const rMin = Math.min(sel.startRow, sel.endRow ?? sel.startRow);
+  const rMax = Math.max(sel.startRow, sel.endRow ?? sel.startRow);
+  const cMin = Math.min(sel.startCol, sel.endCol ?? sel.startCol);
+  const cMax = Math.max(sel.startCol, sel.endCol ?? sel.startCol);
+  return r >= rMin && r <= rMax && c >= cMin && c <= cMax;
+}
+
 export default function ExcelViewer({
   doc,
   token,
   socket,
+  annotations = [],
   activeSheetIndex, // 1-based
   onSheetChange,
   onSheetCount,
@@ -76,7 +96,13 @@ export default function ExcelViewer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [highlight, setHighlight] = useState(null); // { documentId, sheetIndex, row, col, cellRef, by, color }
+  const [highlight, setHighlight] = useState(null);
+  const [dragSel, setDragSel] = useState(null);
+
+  const tableRef = useRef(null);
+  const isMouseDraggingRef = useRef(false);
+  const dragSelRef = useRef(null);
+  const didMouseDownRef = useRef(false);
 
   // Load Excel / CSV file
   useEffect(() => {
@@ -119,12 +145,25 @@ export default function ExcelViewer({
     };
   }, [doc.id, doc.mime_type, doc.original_name, token, onSheetCount]);
 
-  // Listen to synced cell/row highlight from room
+  // Listen to synced cell/row/col/range highlight from room
   useEffect(() => {
     if (!socket) return;
     const onHighlighted = (payload) => {
-      if (payload.documentId === doc.id) {
-        setHighlight(payload);
+      if (payload.documentId !== doc.id) return;
+      if (payload.mode === 'clear') {
+        setHighlight(null);
+        return;
+      }
+      setHighlight(payload);
+
+      // Gently scroll focused cell/row into view when another participant highlights it
+      if (payload.socketId !== socket.id && tableRef.current) {
+        const targetRow = payload.startRow ?? 0;
+        const targetCol = payload.startCol ?? 0;
+        const el =
+          tableRef.current.querySelector(`[data-rc="${targetRow}:${targetCol}"]`) ||
+          tableRef.current.querySelector(`[data-row="${targetRow}"]`);
+        el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
       }
     };
     socket.on('sheet:highlighted', onHighlighted);
@@ -139,6 +178,11 @@ export default function ExcelViewer({
     if (!workbook || !activeSheetName) return null;
     return parseSheetGrid(workbook.Sheets[activeSheetName]);
   }, [workbook, activeSheetName]);
+
+  const sheetMarks = useMemo(
+    () => annotations.filter((a) => a.type === 'sheet-mark'),
+    [annotations],
+  );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -155,21 +199,198 @@ export default function ExcelViewer({
     return count;
   }, [grid, normalizedQuery]);
 
-  const activeHighlight =
-    highlight &&
-    highlight.documentId === doc.id &&
-    Number(highlight.sheetIndex) === safeSheetIdx
+  const activeHighlight = dragSel
+    ? { ...dragSel, documentId: doc.id, sheetIndex: safeSheetIdx }
+    : highlight &&
+        highlight.documentId === doc.id &&
+        Number(highlight.sheetIndex) === safeSheetIdx
       ? highlight
       : null;
 
-  const handleCellClick = (r, c, addr) => {
+  const formatSelectionLabel = (sel) => {
+    if (!sel || sel.mode === 'clear') return '';
+    if (sel.mode === 'row') {
+      const r1 = Math.min(sel.startRow, sel.endRow ?? sel.startRow) + 1;
+      const r2 = Math.max(sel.startRow, sel.endRow ?? sel.startRow) + 1;
+      return r1 === r2 ? `第 ${r1} 列` : `第 ${r1}～${r2} 列`;
+    }
+    if (sel.mode === 'col') {
+      const c1 = colIndexToLetter(Math.min(sel.startCol, sel.endCol ?? sel.startCol));
+      const c2 = colIndexToLetter(Math.max(sel.startCol, sel.endCol ?? sel.startCol));
+      return c1 === c2 ? `${c1} 欄` : `${c1}～${c2} 欄`;
+    }
+    const rMin = Math.min(sel.startRow, sel.endRow ?? sel.startRow);
+    const rMax = Math.max(sel.startRow, sel.endRow ?? sel.startRow);
+    const cMin = Math.min(sel.startCol, sel.endCol ?? sel.startCol);
+    const cMax = Math.max(sel.startCol, sel.endCol ?? sel.startCol);
+    const startAddr = `${colIndexToLetter(cMin)}${rMin + 1}`;
+    const endAddr = `${colIndexToLetter(cMax)}${rMax + 1}`;
+    return startAddr === endAddr ? startAddr : `${startAddr}:${endAddr}`;
+  };
+
+  const emitHighlight = (sel) => {
+    if (!sel) return;
+    const normalizedMode =
+      sel.mode === 'range' &&
+      sel.startRow === (sel.endRow ?? sel.startRow) &&
+      sel.startCol === (sel.endCol ?? sel.startCol)
+        ? 'cell'
+        : sel.mode;
+    const normalized = { ...sel, mode: normalizedMode };
+    const label = formatSelectionLabel(normalized);
     socket?.emit('sheet:highlight', {
       documentId: doc.id,
       sheetIndex: safeSheetIdx,
-      row: r,
-      col: c,
-      cellRef: addr,
+      mode: normalized.mode,
+      startRow: normalized.startRow,
+      startCol: normalized.startCol,
+      endRow: normalized.endRow ?? normalized.startRow,
+      endCol: normalized.endCol ?? normalized.startCol,
+      label,
     });
+  };
+
+  const emitHighlightRef = useRef(emitHighlight);
+  emitHighlightRef.current = emitHighlight;
+
+  // Finish drag-range selection on global mouseup
+  useEffect(() => {
+    const onUp = () => {
+      if (!isMouseDraggingRef.current) return;
+      isMouseDraggingRef.current = false;
+      const finalSel = dragSelRef.current;
+      dragSelRef.current = null;
+      setDragSel(null);
+      if (finalSel) {
+        emitHighlightRef.current(finalSel);
+      }
+      // Reset didMouseDown on next tick so trailing click event is ignored
+      window.setTimeout(() => {
+        didMouseDownRef.current = false;
+      }, 0);
+    };
+    window.addEventListener('mouseup', onUp);
+    return () => window.removeEventListener('mouseup', onUp);
+  }, []);
+
+  const handleRowHeaderMouseDown = (r, e) => {
+    if (e.button !== 0) return;
+    didMouseDownRef.current = true;
+    isMouseDraggingRef.current = true;
+    const next = { mode: 'row', startRow: r, endRow: r, startCol: 0, endCol: 0 };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleRowHeaderMouseEnter = (r) => {
+    if (!isMouseDraggingRef.current || dragSelRef.current?.mode !== 'row') return;
+    const next = { ...dragSelRef.current, endRow: r };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleRowHeaderTap = (r) => {
+    if (didMouseDownRef.current) {
+      didMouseDownRef.current = false;
+      return;
+    }
+    emitHighlight({ mode: 'row', startRow: r, endRow: r, startCol: 0, endCol: 0 });
+  };
+
+  const handleColHeaderMouseDown = (c, e) => {
+    if (e.button !== 0) return;
+    didMouseDownRef.current = true;
+    isMouseDraggingRef.current = true;
+    const next = { mode: 'col', startRow: 0, endRow: 0, startCol: c, endCol: c };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleColHeaderMouseEnter = (c) => {
+    if (!isMouseDraggingRef.current || dragSelRef.current?.mode !== 'col') return;
+    const next = { ...dragSelRef.current, endCol: c };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleColHeaderTap = (c) => {
+    if (didMouseDownRef.current) {
+      didMouseDownRef.current = false;
+      return;
+    }
+    emitHighlight({ mode: 'col', startRow: 0, endRow: 0, startCol: c, endCol: c });
+  };
+
+  const handleCellMouseDown = (r, c, e) => {
+    if (e.button !== 0) return;
+    didMouseDownRef.current = true;
+    isMouseDraggingRef.current = true;
+    const next = { mode: 'range', startRow: r, startCol: c, endRow: r, endCol: c };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleCellMouseEnter = (r, c) => {
+    if (!isMouseDraggingRef.current || dragSelRef.current?.mode !== 'range') return;
+    const next = { ...dragSelRef.current, endRow: r, endCol: c };
+    dragSelRef.current = next;
+    setDragSel(next);
+  };
+
+  const handleCellTap = (r, c) => {
+    // Handles pure touch taps on tablets cleanly without overwriting desktop drag ranges
+    if (didMouseDownRef.current) {
+      didMouseDownRef.current = false;
+      return;
+    }
+    emitHighlight({ mode: 'cell', startRow: r, startCol: c, endRow: r, endCol: c });
+  };
+
+  const handleClearFocus = () => {
+    setHighlight(null);
+    socket?.emit('sheet:highlight', {
+      documentId: doc.id,
+      sheetIndex: safeSheetIdx,
+      mode: 'clear',
+    });
+  };
+
+  const handleApplyPersistentMark = (markColor) => {
+    if (!activeHighlight || activeHighlight.mode === 'clear') return;
+    socket?.emit('annotation:add', {
+      documentId: doc.id,
+      page: safeSheetIdx,
+      type: 'sheet-mark',
+      data: {
+        mode: activeHighlight.mode,
+        startRow: activeHighlight.startRow,
+        startCol: activeHighlight.startCol,
+        endRow: activeHighlight.endRow ?? activeHighlight.startRow,
+        endCol: activeHighlight.endCol ?? activeHighlight.startCol,
+        color: markColor,
+      },
+    });
+  };
+
+  const handleClearSheetMarks = () => {
+    if (!sheetMarks.length) return;
+    if (!window.confirm('確定要清除目前這個工作表的所有永久反白標記嗎？')) return;
+    socket?.emit('annotation:clear', {
+      documentId: doc.id,
+      page: safeSheetIdx,
+    });
+  };
+
+  const getPersistentMarkClass = (r, c) => {
+    // Latest mark wins; 'none' clears persistent mark for those cells
+    for (let i = sheetMarks.length - 1; i >= 0; i -= 1) {
+      const m = sheetMarks[i].data;
+      if (selectionCovers(m, r, c)) {
+        if (m.color === 'none') return '';
+        return `excel-mark-${m.color || 'yellow'}`;
+      }
+    }
+    return '';
   };
 
   if (loading) {
@@ -189,6 +410,7 @@ export default function ExcelViewer({
   }
 
   const fontSizePx = Math.round((13 * zoom) / 100);
+  const focusLabel = activeHighlight ? formatSelectionLabel(activeHighlight) : '';
 
   return (
     <div className="excel-shell">
@@ -209,20 +431,77 @@ export default function ExcelViewer({
         </div>
 
         <div className="excel-tools">
-          {activeHighlight && (
-            <span
-              className="badge"
-              style={{
-                background: 'var(--accent-soft)',
-                color: 'var(--accent)',
-                border: '1px solid var(--accent-border)',
-              }}
-            >
-              {activeHighlight.by} 聚焦 {activeHighlight.cellRef}
+          {activeHighlight && focusLabel && (
+            <span className="excel-focus-banner">
+              <span>
+                {activeHighlight.by ? `${activeHighlight.by} 正在講：` : '已選取：'}
+                {focusLabel}
+              </span>
+              <button
+                type="button"
+                onClick={handleClearFocus}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  display: 'inline-flex',
+                  color: 'inherit',
+                }}
+                title="取消目前反白聚焦"
+              >
+                <X size={13} />
+              </button>
             </span>
           )}
 
-          <div style={{ position: 'relative', width: 190 }}>
+          {/* Persistent highlight mark buttons */}
+          <div className="toolbar-group" style={{ gap: 4 }} title="將目前選取的列／格永久加上底色反白標記">
+            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <Highlighter size={12} /> 永久反白：
+            </span>
+            {[
+              { id: 'yellow', label: '黃', bg: '#fde047' },
+              { id: 'green', label: '綠', bg: '#86efac' },
+              { id: 'red', label: '紅', bg: '#fca5a5' },
+              { id: 'none', label: '無色', bg: '#ffffff' },
+            ].map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className="btn btn-sm"
+                disabled={!activeHighlight}
+                onClick={() => handleApplyPersistentMark(m.id)}
+                style={{
+                  height: 26,
+                  padding: '0 8px',
+                  fontSize: 11.5,
+                  background: m.bg,
+                  borderColor: 'rgba(0,0,0,0.16)',
+                  color: '#1f2937',
+                }}
+                title={
+                  m.id === 'none'
+                    ? '移除目前選取列／格的永久反白底色'
+                    : `將目前選取的列／格標記為${m.label}色`
+                }
+              >
+                {m.label}
+              </button>
+            ))}
+            {sheetMarks.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-icon"
+                style={{ width: 26, height: 26 }}
+                onClick={handleClearSheetMarks}
+                title="清除本工作表所有永久反白標記"
+              >
+                <Trash2 size={12} />
+              </button>
+            )}
+          </div>
+
+          <div style={{ position: 'relative', width: 170 }}>
             <Search
               size={13}
               style={{
@@ -253,7 +532,7 @@ export default function ExcelViewer({
             download={doc.original_name}
             title="下載原始試算表"
           >
-            <Download size={13} /> 下載原檔
+            <Download size={13} /> 原檔
           </a>
         </div>
       </div>
@@ -264,49 +543,102 @@ export default function ExcelViewer({
             此工作表目前沒有資料。
           </div>
         ) : (
-          <table className="excel-table" style={{ fontSize: `${fontSizePx}px` }}>
+          <table
+            ref={tableRef}
+            className={`excel-table ${dragSel ? 'is-dragging' : ''}`}
+            style={{ fontSize: `${fontSizePx}px` }}
+          >
             <thead>
               <tr>
                 <th className="excel-corner">#</th>
-                {Array.from({ length: grid.colCount }).map((_, c) => (
-                  <th key={c} className="excel-col-head">
-                    {colIndexToLetter(c)}
-                  </th>
-                ))}
+                {Array.from({ length: grid.colCount }).map((_, c) => {
+                  const colActive =
+                    activeHighlight &&
+                    activeHighlight.mode !== 'row' &&
+                    c >= Math.min(activeHighlight.startCol, activeHighlight.endCol ?? activeHighlight.startCol) &&
+                    c <= Math.max(activeHighlight.startCol, activeHighlight.endCol ?? activeHighlight.startCol);
+                  return (
+                    <th
+                      key={c}
+                      className={`excel-col-head ${colActive ? 'active' : ''}`}
+                      onMouseDown={(e) => handleColHeaderMouseDown(c, e)}
+                      onMouseEnter={() => handleColHeaderMouseEnter(c)}
+                      onClick={() => handleColHeaderTap(c)}
+                      title={`點擊或拖曳反白整欄 ${colIndexToLetter(c)}`}
+                    >
+                      {colIndexToLetter(c)}
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
               {grid.rows.map((row, r) => {
-                const isRowFocused = activeHighlight && activeHighlight.row === r;
+                const rowActive =
+                  activeHighlight &&
+                  activeHighlight.mode !== 'col' &&
+                  r >= Math.min(activeHighlight.startRow, activeHighlight.endRow ?? activeHighlight.startRow) &&
+                  r <= Math.max(activeHighlight.startRow, activeHighlight.endRow ?? activeHighlight.startRow);
+                const isSingleCellGuide =
+                  activeHighlight &&
+                  (activeHighlight.mode === 'cell' || activeHighlight.mode === 'range') &&
+                  rowActive;
                 return (
-                  <tr key={r} className={isRowFocused ? 'excel-row-focused' : ''}>
-                    <td className="excel-row-head">{r + 1}</td>
+                  <tr
+                    key={r}
+                    data-row={r}
+                    className={isSingleCellGuide ? 'excel-row-guide' : ''}
+                  >
+                    <td
+                      className={`excel-row-head ${rowActive ? 'active' : ''}`}
+                      onMouseDown={(e) => handleRowHeaderMouseDown(r, e)}
+                      onMouseEnter={() => handleRowHeaderMouseEnter(r)}
+                      onClick={() => handleRowHeaderTap(r)}
+                      title={`點擊或拖曳反白整列（第 ${r + 1} 列）`}
+                    >
+                      {r + 1}
+                    </td>
                     {row.map((cell, c) => {
                       const key = `${r}:${c}`;
                       if (grid.skip.has(key)) return null;
                       const merge = grid.merges.get(key);
-                      const isCellFocused =
+                      const isSelected = selectionCovers(activeHighlight, r, c);
+                      const isPrimary =
                         activeHighlight &&
-                        activeHighlight.row === r &&
-                        activeHighlight.col === c;
+                        activeHighlight.mode !== 'row' &&
+                        activeHighlight.mode !== 'col' &&
+                        activeHighlight.startRow === r &&
+                        activeHighlight.startCol === c;
+                      const colGuide =
+                        activeHighlight &&
+                        (activeHighlight.mode === 'cell' || activeHighlight.mode === 'range') &&
+                        c >= Math.min(activeHighlight.startCol, activeHighlight.endCol ?? activeHighlight.startCol) &&
+                        c <= Math.max(activeHighlight.startCol, activeHighlight.endCol ?? activeHighlight.startCol);
                       const isMatch =
                         normalizedQuery &&
                         cell.text &&
                         cell.text.toLowerCase().includes(normalizedQuery);
+                      const markClass = getPersistentMarkClass(r, c);
                       return (
                         <td
                           key={c}
+                          data-rc={key}
                           rowSpan={merge?.rowSpan}
                           colSpan={merge?.colSpan}
                           className={[
                             cell.isNum ? 'excel-num' : '',
-                            isCellFocused ? 'excel-cell-focused' : '',
+                            markClass,
+                            colGuide && !isSelected ? 'excel-col-guide' : '',
+                            isSelected ? 'excel-cell-selected' : '',
+                            isPrimary ? 'excel-cell-primary' : '',
                             isMatch ? 'excel-cell-match' : '',
                           ]
                             .filter(Boolean)
                             .join(' ')}
-                          onClick={() => handleCellClick(r, c, cell.addr)}
-                          title={`點擊同步聚焦 ${cell.addr}`}
+                          onMouseDown={(e) => handleCellMouseDown(r, c, e)}
+                          onMouseEnter={() => handleCellMouseEnter(r, c)}
+                          onClick={() => handleCellTap(r, c)}
+                          title={`點擊反白 ${cell.addr}（按住拖曳可反白多格；點左側列號可反白整列）`}
                         >
                           {cell.text}
                         </td>
@@ -321,7 +653,9 @@ export default function ExcelViewer({
       </div>
 
       <div className="excel-statusbar">
-        <span>點擊任一儲存格可同步反白聚焦給全房成員（目前工作表：{activeSheetName}，共 {grid?.totalRows || 0} 列）</span>
+        <span>
+          操作提示：點左側<strong>列號</strong>反白整列 · 點上方<strong>欄標</strong>反白整欄 · 點擊或拖曳儲存格反白指定格，全房即時同步（{activeSheetName}，共 {grid?.totalRows || 0} 列）
+        </span>
         {grid?.truncated && (
           <span style={{ color: 'var(--amber)' }}>
             為維持流暢度，已顯示前 {MAX_ROWS} 列 × {MAX_COLS} 欄
