@@ -112,6 +112,7 @@ export default function DocumentStage({
   documents,
   activeDocumentId,
   syncedPage,
+  onSyncedPageChange,
   annotations,
   remoteCursors,
   notes,
@@ -296,12 +297,31 @@ export default function DocumentStage({
     const clamped = Math.min(Math.max(1, nextPage), numPages);
     setLocalPage(clamped);
     if (followSync) {
+      onSyncedPageChange?.(clamped);
       socket?.emit('document:page', { page: clamped });
     }
   };
 
+  useEffect(() => {
+    if (stageMode !== 'document' || !isPdf || numPages <= 1) return;
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        goToPage(displayedPage + 1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        goToPage(displayedPage - 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const selectDocument = (docId) => {
     setLocalPage(1);
+    onSyncedPageChange?.(1);
     socket?.emit('document:select', { documentId: docId, page: 1 });
   };
 

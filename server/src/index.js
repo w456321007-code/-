@@ -697,7 +697,7 @@ io.on('connection', (socket) => {
   socket.on('document:page', ({ page }) => {
     const pageNum = Math.max(1, Number(page || 1));
     updateRoomPage(roomCode, pageNum);
-    socket.to(roomCode).emit('document:page-changed', {
+    io.to(roomCode).emit('document:page-changed', {
       page: pageNum,
       by: `[${department}] ${name}`,
     });

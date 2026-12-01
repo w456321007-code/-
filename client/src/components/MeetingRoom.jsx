@@ -380,6 +380,7 @@ export default function MeetingRoom({ session, onLeave }) {
             documents={documents}
             activeDocumentId={activeDocumentId}
             syncedPage={syncedPage}
+            onSyncedPageChange={setSyncedPage}
             annotations={annotations}
             remoteCursors={remoteCursors}
             notes={notes}
