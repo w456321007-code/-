@@ -12,7 +12,9 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  UserCheck,
   Users,
+  UserX,
   Video,
   Wand2,
 } from 'lucide-react';
@@ -49,6 +51,9 @@ export default function RightSidebar({
   socket,
   participants,
   participantsHistory,
+  kickedList = [],
+  onKickParticipant,
+  onUnbanParticipant,
   transcripts,
   recordings,
   messages,
@@ -623,38 +628,87 @@ export default function RightSidebar({
             <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }}>
               目前在線成員（{participants.length}）
             </div>
-            {participants.map((p) => (
-              <div key={p.socketId} className="participant-row">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                  <div
-                    className="participant-avatar-sm"
-                    style={{ background: p.color || '#0F5C5C' }}
-                  >
-                    {(p.name || '?').slice(0, 1)}
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                      {p.name}
-                      {p.role === 'host' && (
-                        <span className="badge badge-accent" style={{ marginLeft: 6, fontSize: 10.5 }}>
-                          主持人
-                        </span>
-                      )}
+            {participants.map((p) => {
+              const isMe = p.socketId === socket?.id;
+              const canKick = me.role === 'host' && !isMe && p.role !== 'host';
+              return (
+                <div key={p.socketId} className="participant-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                    <div
+                      className="participant-avatar-sm"
+                      style={{ background: p.color || '#0F5C5C' }}
+                    >
+                      {(p.name || '?').slice(0, 1)}
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{p.department}</div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                        {p.name}
+                        {isMe && (
+                          <span style={{ marginLeft: 4, fontSize: 11, color: 'var(--ink-muted)' }}>
+                            (我)
+                          </span>
+                        )}
+                        {p.role === 'host' && (
+                          <span className="badge badge-accent" style={{ marginLeft: 6, fontSize: 10.5 }}>
+                            主持人
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{p.department}</div>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {p.isRecording && <span className="badge badge-danger">錄音中</span>}
+                    {p.micOn ? (
+                      <Mic size={15} color="var(--accent)" />
+                    ) : (
+                      <MicOff size={15} color="var(--ink-muted)" />
+                    )}
+                    {p.camOn && <Video size={15} color="var(--accent)" />}
+                    {canKick && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        style={{ height: 26, padding: '0 8px', fontSize: 11.5 }}
+                        onClick={() => onKickParticipant?.(p)}
+                        title={`將 [${p.department}] ${p.name} 移出會議室`}
+                      >
+                        <UserX size={12} /> 移出
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {p.isRecording && <span className="badge badge-danger">錄音中</span>}
-                  {p.micOn ? (
-                    <Mic size={15} color="var(--accent)" />
-                  ) : (
-                    <MicOff size={15} color="var(--ink-muted)" />
-                  )}
-                  {p.camOn && <Video size={15} color="var(--accent)" />}
+              );
+            })}
+
+            {me.role === 'host' && kickedList.length > 0 && (
+              <>
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--danger)', marginTop: 12 }}>
+                  已移出／禁止重進名單（{kickedList.length}）
                 </div>
-              </div>
-            ))}
+                {kickedList.map((item) => (
+                  <div key={item.key} className="participant-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        [{item.department}] {item.name}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                        已移出，目前無法自行重進
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 26, padding: '0 8px', fontSize: 11.5, flexShrink: 0 }}
+                      onClick={() => onUnbanParticipant?.(item)}
+                      title="解除封鎖，允許該成員重新輸入密碼進房"
+                    >
+                      <UserCheck size={12} /> 允許重進
+                    </button>
+                  </div>
+                ))}
+              </>
+            )}
 
             {participantsHistory.length > 0 && (
               <>

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
-import { Mic, MicOff, VideoOff } from 'lucide-react';
+import { Mic, MicOff, UserX, VideoOff } from 'lucide-react';
 
-function MediaTile({ participant, stream, isLocal }) {
+function MediaTile({ participant, stream, isLocal, canKick, onKick }) {
   const videoRef = useRef(null);
   const audioRef = useRef(null);
 
@@ -33,6 +33,18 @@ function MediaTile({ participant, stream, isLocal }) {
 
   return (
     <div className={`participant-tile ${participant.isSpeaking ? 'speaking' : ''}`}>
+      {canKick && (
+        <button
+          type="button"
+          className="tile-kick-btn"
+          onClick={() => onKick?.(participant)}
+          title={`將 [${participant.department}] ${participant.name} 移出會議室`}
+          aria-label={`移出 ${participant.name}`}
+        >
+          <UserX size={13} />
+        </button>
+      )}
+
       {hasVideo ? (
         <video
           ref={videoRef}
@@ -73,6 +85,8 @@ function MediaTile({ participant, stream, isLocal }) {
 export default function VideoStrip({
   participants,
   mySocketId,
+  isHost = false,
+  onKickParticipant,
   localStream,
   remoteStreams,
 }) {
@@ -83,12 +97,15 @@ export default function VideoStrip({
       {participants.map((p) => {
         const isLocal = p.socketId === mySocketId;
         const stream = isLocal ? localStream : remoteStreams[p.socketId];
+        const canKick = Boolean(isHost && !isLocal && p.role !== 'host');
         return (
           <MediaTile
             key={p.socketId}
             participant={p}
             stream={stream}
             isLocal={isLocal}
+            canKick={canKick}
+            onKick={onKickParticipant}
           />
         );
       })}

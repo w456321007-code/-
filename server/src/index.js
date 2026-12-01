@@ -145,6 +145,28 @@ const uploadRecording = multer({
 
 // Track live participants per room: Map<roomCode, Map<socketId, ParticipantState>>
 const liveRooms = new Map();
+// Track kicked participantIds (revokes active JWTs) & kicked identities (blocks re-join)
+const kickedParticipantIds = new Map(); // Map<roomCode, Set<participantId>>
+const kickedIdentities = new Map(); // Map<roomCode, Map<key, { key, department, name, by, kickedAt }>>
+
+function identityKey(department, name) {
+  return `${String(department || '').trim()}::${String(name || '').trim()}`;
+}
+
+function isSessionKicked(session) {
+  if (!session) return false;
+  return Boolean(kickedParticipantIds.get(session.roomCode)?.has(session.participantId));
+}
+
+function isIdentityKicked(roomCode, department, name) {
+  return Boolean(kickedIdentities.get(roomCode)?.has(identityKey(department, name)));
+}
+
+function getKickedList(roomCode) {
+  const map = kickedIdentities.get(roomCode);
+  if (!map) return [];
+  return Array.from(map.values());
+}
 
 function getRoomParticipants(roomCode) {
   const map = liveRooms.get(roomCode);
@@ -172,6 +194,9 @@ function requireRoomAuth(req, res, next) {
   const session = verifySessionToken(token);
   if (!session) {
     return res.status(401).json({ error: '驗證已失效，請重新輸入房間密碼進入會議。' });
+  }
+  if (isSessionKicked(session)) {
+    return res.status(403).json({ error: '您已被主持人移出此會議室。' });
   }
   if (req.params.code && req.params.code.toUpperCase() !== session.roomCode) {
     return res.status(403).json({ error: '沒有此會議室的存取權限。' });
@@ -312,6 +337,8 @@ app.delete('/api/rooms/:code', requireRoomAuth, (req, res) => {
     by: `[${req.session.department}] ${req.session.name}`,
   });
   liveRooms.delete(code);
+  kickedParticipantIds.delete(code);
+  kickedIdentities.delete(code);
   deleteRoomCascade(code);
   return res.json({ ok: true });
 });
@@ -344,6 +371,11 @@ app.post('/api/rooms/:code/join', (req, res) => {
   }
 
   const isHost = room.host_department === department && room.host_name === name;
+  if (!isHost && isIdentityKicked(code, department, name)) {
+    return res.status(403).json({
+      error: '您已被主持人移出此會議室，目前無法重新加入。如需重進請聯絡主持人解除封鎖。',
+    });
+  }
   const role = isHost ? 'host' : 'participant';
   logParticipantJoin({ roomCode: code, department, name, role });
 
@@ -388,6 +420,7 @@ app.get('/api/rooms/:code/state', requireRoomAuth, (req, res) => {
     summary: getLatestSummary(code),
     participants: getRoomParticipants(code),
     participantsHistory: listParticipantsHistory(code),
+    kickedList: req.session.role === 'host' ? getKickedList(code) : [],
     serverEnvKeys: getServerEnvKeys(),
   });
 });
@@ -735,6 +768,9 @@ io.use((socket, next) => {
   if (!session) {
     return next(new Error('AUTH_INVALID'));
   }
+  if (isSessionKicked(session)) {
+    return next(new Error('KICKED'));
+  }
   const room = getRoomByCode(session.roomCode);
   if (!room) {
     return next(new Error('ROOM_NOT_FOUND'));
@@ -1037,6 +1073,73 @@ io.on('connection', (socket) => {
       text: clean,
     });
     io.to(roomCode).emit('chat:added', msg);
+  });
+
+  // Host-only kick & unban controls
+  socket.on('participant:kick', ({ socketId: targetSocketId }) => {
+    if (role !== 'host' || !targetSocketId) return;
+    const target = roomMap.get(targetSocketId);
+    if (!target || target.socketId === socket.id || target.role === 'host') return;
+
+    if (!kickedParticipantIds.has(roomCode)) {
+      kickedParticipantIds.set(roomCode, new Set());
+    }
+    kickedParticipantIds.get(roomCode).add(target.participantId);
+
+    if (!kickedIdentities.has(roomCode)) {
+      kickedIdentities.set(roomCode, new Map());
+    }
+    const key = identityKey(target.department, target.name);
+    const byLabel = `[${department}] ${name}`;
+    kickedIdentities.get(roomCode).set(key, {
+      key,
+      department: target.department,
+      name: target.name,
+      by: byLabel,
+      kickedAt: new Date().toISOString(),
+    });
+
+    // Remove target immediately from live room & notify others
+    roomMap.delete(targetSocketId);
+    broadcastParticipants(roomCode);
+    io.to(roomCode).emit('peer:left', { socketId: targetSocketId });
+    io.to(roomCode).emit('cursor:moved', { socketId: targetSocketId, active: false });
+    io.to(roomCode).emit('laser:moved', { socketId: targetSocketId, active: false });
+    io.to(roomCode).emit('transcript:interim', { socketId: targetSocketId, text: '' });
+
+    // Notify and forcibly disconnect the kicked socket
+    const targetSocket = io.sockets.sockets.get(targetSocketId);
+    if (targetSocket) {
+      targetSocket.leave(roomCode);
+      targetSocket.emit('room:kicked', { by: byLabel });
+      setTimeout(() => {
+        try {
+          targetSocket.disconnect(true);
+        } catch {
+          // ignore
+        }
+      }, 120);
+    }
+
+    io.to(roomCode).emit('participant:kicked', {
+      department: target.department,
+      name: target.name,
+      by: byLabel,
+      kickedList: getKickedList(roomCode),
+    });
+  });
+
+  socket.on('participant:unban', ({ key }) => {
+    if (role !== 'host' || !key) return;
+    const map = kickedIdentities.get(roomCode);
+    if (!map || !map.has(key)) return;
+    const entry = map.get(key);
+    map.delete(key);
+    io.to(roomCode).emit('room:kicked-list', {
+      kickedList: getKickedList(roomCode),
+      unbanned: entry ? `[${entry.department}] ${entry.name}` : '',
+      by: `[${department}] ${name}`,
+    });
   });
 
   socket.on('disconnect', () => {

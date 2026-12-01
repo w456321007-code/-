@@ -43,6 +43,7 @@ export default function MeetingRoom({ session, onLeave }) {
 
   const [participants, setParticipants] = useState([]);
   const [participantsHistory, setParticipantsHistory] = useState([]);
+  const [kickedList, setKickedList] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [activeDocumentId, setActiveDocumentId] = useState(
     initialRoom.activeDocumentId || null,
@@ -123,6 +124,7 @@ export default function MeetingRoom({ session, onLeave }) {
         setSummary(data.summary || null);
         setParticipants(data.participants || []);
         setParticipantsHistory(data.participantsHistory || []);
+        setKickedList(data.kickedList || []);
         if (data.serverEnvKeys) setServerEnvKeys(data.serverEnvKeys);
       })
       .catch((err) => {
@@ -147,6 +149,11 @@ export default function MeetingRoom({ session, onLeave }) {
     s.on('connect', () => setConnected(true));
     s.on('disconnect', () => setConnected(false));
     s.on('connect_error', (err) => {
+      if (err.message === 'KICKED') {
+        window.alert('您已被主持人移出此會議室。');
+        onLeave();
+        return;
+      }
       if (err.message === 'AUTH_INVALID' || err.message === 'ROOM_NOT_FOUND') {
         pushToast('會議室連線驗證已過期，請重新輸入密碼進入。', 'error');
         onLeave();
@@ -302,10 +309,47 @@ export default function MeetingRoom({ session, onLeave }) {
       onLeave();
     });
 
+    s.on('room:kicked', ({ by }) => {
+      window.alert(`您已被主持人 ${by} 移出此會議室。`);
+      onLeave();
+    });
+
+    s.on('participant:kicked', ({ department: dep, name: targetName, by, kickedList: nextList }) => {
+      if (Array.isArray(nextList)) setKickedList(nextList);
+      pushToast(`${by} 已將 [${dep}] ${targetName} 移出會議室`);
+    });
+
+    s.on('room:kicked-list', ({ kickedList: nextList, unbanned, by }) => {
+      if (Array.isArray(nextList)) setKickedList(nextList);
+      if (unbanned) {
+        pushToast(`${by} 已解除封鎖 ${unbanned}（可重新輸入密碼加入）`, 'success');
+      }
+    });
+
     return () => {
       s.disconnect();
     };
   }, [token, onLeave, pushToast]);
+
+  const handleKickParticipant = useCallback(
+    (target) => {
+      if (!target?.socketId || me.role !== 'host') return;
+      const ok = window.confirm(
+        `確定要將「[${target.department}] ${target.name}」移出此會議室嗎？\n移出後該成員會立即斷線，且在解除封鎖前無法重新進入。`,
+      );
+      if (!ok) return;
+      socket?.emit('participant:kick', { socketId: target.socketId });
+    },
+    [socket, me.role],
+  );
+
+  const handleUnbanParticipant = useCallback(
+    (entry) => {
+      if (!entry?.key || me.role !== 'host') return;
+      socket?.emit('participant:unban', { key: entry.key });
+    },
+    [socket, me.role],
+  );
 
   const handleNotesChange = useCallback(
     (nextText) => {
@@ -454,6 +498,8 @@ export default function MeetingRoom({ session, onLeave }) {
             <VideoStrip
               participants={participants}
               mySocketId={socket?.id}
+              isHost={me.role === 'host'}
+              onKickParticipant={handleKickParticipant}
               localStream={webrtc.localStream}
               remoteStreams={webrtc.remoteStreams}
             />
@@ -566,6 +612,9 @@ export default function MeetingRoom({ session, onLeave }) {
           socket={socket}
           participants={participants}
           participantsHistory={participantsHistory}
+          kickedList={kickedList}
+          onKickParticipant={handleKickParticipant}
+          onUnbanParticipant={handleUnbanParticipant}
           transcripts={transcripts}
           recordings={recordings}
           messages={messages}
