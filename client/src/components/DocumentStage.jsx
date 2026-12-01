@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -37,9 +36,22 @@ import {
   sliceStrokeByEraserPath,
   strokeHitByEraserSegment,
 } from '../utils/eraserGeometry.js';
-import ExcelViewer from './ExcelViewer.jsx';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+const ExcelViewer = lazy(() => import('./ExcelViewer.jsx'));
+
+let pdfjsLibPromise = null;
+async function loadPdfJs() {
+  if (!pdfjsLibPromise) {
+    pdfjsLibPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([lib, workerMod]) => {
+      lib.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return lib;
+    });
+  }
+  return pdfjsLibPromise;
+}
 
 const STROKE_COLORS = ['#0F5C5C', '#C43734', '#D97706', '#1D4ED8', '#1A2022'];
 
@@ -185,6 +197,7 @@ export default function DocumentStage({
   syncedPage,
   onSyncedPageChange,
   hostSyncOnly,
+  annotationsLocked = false,
   rotations,
   onRotationsChange,
   annotations,
@@ -333,6 +346,7 @@ export default function DocumentStage({
 
   const isHost = me?.role === 'host';
   const canBroadcastSync = !hostSyncOnly || isHost;
+  const canAnnotate = isHost || !annotationsLocked;
   const isPdf = activeDoc?.mime_type === 'application/pdf';
   const isSpreadsheet = Boolean(
     activeDoc &&
@@ -358,7 +372,16 @@ export default function DocumentStage({
     }
   }, [syncedPage, followSync]);
 
-  // Load PDF document when activeDoc changes
+  // If host locks whiteboard while a non-host has a drawing tool active, switch them to Move mode
+  useEffect(() => {
+    if (!canAnnotate && tool !== 'pointer') {
+      setTool('pointer');
+      setPendingPin(null);
+      setEraserMenuOpen(false);
+    }
+  }, [canAnnotate, tool]);
+
+  // Load PDF document when activeDoc changes (pdfjs-dist is dynamically imported on demand)
   useEffect(() => {
     let cancelled = false;
     let loadingTask = null;
@@ -374,12 +397,14 @@ export default function DocumentStage({
     setPdfLoading(true);
     const url = documentFileUrl(activeDoc.id, token);
 
-    fetch(url, { signal: abortCtrl.signal })
-      .then((res) => {
+    Promise.all([
+      loadPdfJs(),
+      fetch(url, { signal: abortCtrl.signal }).then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.arrayBuffer();
-      })
-      .then((buf) => {
+      }),
+    ])
+      .then(([pdfjsLib, buf]) => {
         if (cancelled) return null;
         loadingTask = pdfjsLib.getDocument({
           data: new Uint8Array(buf),
@@ -797,6 +822,10 @@ export default function DocumentStage({
       return;
     }
 
+    if (!canAnnotate) {
+      return;
+    }
+
     if (tool === 'laser') {
       activeTouchPointerIdRef.current = e.pointerId;
       isLaserDownRef.current = true;
@@ -1075,12 +1104,126 @@ export default function DocumentStage({
   };
 
   const handleClearPage = () => {
-    if (!activeDoc || pageAnnotations.length === 0) return;
+    if (!isHost || !activeDoc || pageAnnotations.length === 0) return;
     if (!window.confirm('確定要清除目前這一頁的所有標註與評論釘點嗎？')) return;
     socket?.emit('annotation:clear', {
       documentId: activeDoc.id,
       page: displayedPage,
     });
+  };
+
+  const handleExportAnnotatedPng = async () => {
+    if (!activeDoc || isSpreadsheet || !frameRef.current) return;
+    try {
+      const baseEl =
+        frameRef.current.querySelector('canvas.pdf-render-canvas') ||
+        frameRef.current.querySelector('img');
+      if (!baseEl) {
+        onToast?.('文件尚未載入完成，請稍候再試。', 'error');
+        return;
+      }
+
+      const cssW = baseEl.clientWidth || frameRef.current.clientWidth || 880;
+      const cssH = baseEl.clientHeight || frameRef.current.clientHeight || 600;
+      const dpr = Math.min(2, window.devicePixelRatio || 1.5);
+      const outW = Math.max(1, Math.round(cssW * dpr));
+      const outH = Math.max(1, Math.round(cssH * dpr));
+
+      const out = document.createElement('canvas');
+      out.width = outW;
+      out.height = outH;
+      const ctx = out.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+
+      // 1. Draw base document (PDF canvas or image)
+      ctx.drawImage(baseEl, 0, 0, outW, outH);
+
+      // 2. Draw all strokes & highlighter paths
+      for (const ann of pageAnnotations) {
+        if (ann.type !== 'stroke' && ann.type !== 'highlight') continue;
+        const pts = ann.data?.points;
+        if (!Array.isArray(pts) || pts.length === 0) continue;
+        const isHl = ann.type === 'highlight';
+        ctx.save();
+        ctx.strokeStyle = ann.data?.color || '#0F5C5C';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = isHl ? 0.36 : 0.92;
+        ctx.lineWidth = (isHl ? 18 : 3.2) * dpr;
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const px = p.x * outW;
+          const py = p.y * outH;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        if (pts.length === 1) {
+          ctx.lineTo(pts[0].x * outW + 0.5, pts[0].y * outH + 0.5);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 3. Draw pinned comments
+      for (const ann of pageAnnotations) {
+        if (ann.type !== 'pin') continue;
+        const px = Number(ann.data?.x || 0) * outW;
+        const py = Number(ann.data?.y || 0) * outH;
+        const author = `[${ann.authorDepartment}] ${ann.authorName}`;
+        const text = String(ann.data?.text || '');
+
+        ctx.save();
+        // Anchor dot
+        ctx.beginPath();
+        ctx.arc(px, py, 5 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = '#d97706';
+        ctx.fill();
+        ctx.lineWidth = 2 * dpr;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        // Comment bubble above anchor
+        ctx.font = `600 ${11 * dpr}px "Noto Sans TC", sans-serif`;
+        const authorW = ctx.measureText(author).width;
+        ctx.font = `400 ${12 * dpr}px "Noto Sans TC", sans-serif`;
+        const textW = ctx.measureText(text).width;
+        const padX = 9 * dpr;
+        const padY = 6 * dpr;
+        const boxW = Math.min(260 * dpr, Math.max(authorW, textW) + padX * 2);
+        const boxH = 38 * dpr;
+        const bx = Math.min(outW - boxW - 6 * dpr, Math.max(6 * dpr, px));
+        const by = Math.max(6 * dpr, py - boxH - 4 * dpr);
+
+        ctx.fillStyle = '#fffbeb';
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 1.5 * dpr;
+        ctx.beginPath();
+        ctx.roundRect?.(bx, by, boxW, boxH, 8 * dpr);
+        if (!ctx.roundRect) ctx.rect(bx, by, boxW, boxH);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#b45309';
+        ctx.font = `700 ${10.5 * dpr}px "Noto Sans TC", sans-serif`;
+        ctx.fillText(author, bx + padX, by + padY + 10 * dpr, boxW - padX * 2);
+
+        ctx.fillStyle = '#1f2937';
+        ctx.font = `400 ${12 * dpr}px "Noto Sans TC", sans-serif`;
+        ctx.fillText(text, bx + padX, by + padY + 25 * dpr, boxW - padX * 2);
+        ctx.restore();
+      }
+
+      const dataUrl = out.toDataURL('image/png');
+      const a = document.createElement('a');
+      const baseName = (activeDoc.original_name || 'document').replace(/\.[^.]+$/, '');
+      a.href = dataUrl;
+      a.download = `${baseName}-第${displayedPage}頁-標註紀錄.png`;
+      a.click();
+      onToast?.(`已匯出「${baseName}」第 ${displayedPage} 頁含標註圖檔。`, 'success');
+    } catch (err) {
+      onToast?.(`匯出標註圖檔失敗：${err.message}`, 'error');
+    }
   };
 
   const insertSummaryToNotes = () => {
@@ -1146,192 +1289,228 @@ export default function DocumentStage({
 
             {activeDoc && !isSpreadsheet && (
               <>
-                <div className="segmented">
-                  <button
-                    id="btn-tool-move"
-                    type="button"
-                    className={tool === 'pointer' ? 'active' : ''}
-                    onClick={() => {
-                      setTool('pointer');
-                      setEraserMenuOpen(false);
-                    }}
-                    title="單指／滑鼠拖曳移動放大後的文件"
-                  >
-                    <Hand size={14} /> 移動
-                  </button>
-                  <button
-                    id="btn-tool-laser"
-                    type="button"
-                    className={tool === 'laser' ? 'active' : ''}
-                    onClick={() => {
-                      setTool('laser');
-                      setEraserMenuOpen(false);
-                    }}
-                    title="雷射筆：拖曳畫出即時同步的紅色雷射光點與自動淡出軌跡"
-                  >
-                    <Crosshair size={14} /> 雷射筆
-                  </button>
-                  <button
-                    type="button"
-                    className={tool === 'pen' ? 'active' : ''}
-                    onClick={() => {
-                      setTool('pen');
-                      setEraserMenuOpen(false);
-                    }}
-                    title="畫筆標註（兩指可隨時縮放與移動）"
-                  >
-                    <Pen size={14} /> 畫筆
-                  </button>
-                  <button
-                    type="button"
-                    className={tool === 'highlight' ? 'active' : ''}
-                    onClick={() => {
-                      setTool('highlight');
-                      setEraserMenuOpen(false);
-                    }}
-                    title="螢光筆重點"
-                  >
-                    <Highlighter size={14} /> 螢光筆
-                  </button>
+                {canAnnotate ? (
+                  <>
+                    <div className="segmented">
+                      <button
+                        id="btn-tool-move"
+                        type="button"
+                        className={tool === 'pointer' ? 'active' : ''}
+                        onClick={() => {
+                          setTool('pointer');
+                          setEraserMenuOpen(false);
+                        }}
+                        title="單指／滑鼠拖曳移動放大後的文件"
+                      >
+                        <Hand size={14} /> 移動
+                      </button>
+                      <button
+                        id="btn-tool-laser"
+                        type="button"
+                        className={tool === 'laser' ? 'active' : ''}
+                        onClick={() => {
+                          setTool('laser');
+                          setEraserMenuOpen(false);
+                        }}
+                        title="雷射筆：拖曳畫出即時同步的紅色雷射光點與自動淡出軌跡"
+                      >
+                        <Crosshair size={14} /> 雷射筆
+                      </button>
+                      <button
+                        type="button"
+                        className={tool === 'pen' ? 'active' : ''}
+                        onClick={() => {
+                          setTool('pen');
+                          setEraserMenuOpen(false);
+                        }}
+                        title="畫筆標註（兩指可隨時縮放與移動）"
+                      >
+                        <Pen size={14} /> 畫筆
+                      </button>
+                      <button
+                        type="button"
+                        className={tool === 'highlight' ? 'active' : ''}
+                        onClick={() => {
+                          setTool('highlight');
+                          setEraserMenuOpen(false);
+                        }}
+                        title="螢光筆重點"
+                      >
+                        <Highlighter size={14} /> 螢光筆
+                      </button>
 
-                  {/* Eraser Dropdown */}
-                  <div ref={eraserMenuRef} className="tool-dropdown-wrap">
-                    <button
-                      id="btn-tool-eraser-dropdown"
-                      type="button"
-                      className={
-                        tool === 'eraser-precision' || tool === 'eraser-stroke' ? 'active' : ''
-                      }
-                      onClick={() => {
-                        if (tool !== 'eraser-precision' && tool !== 'eraser-stroke') {
-                          setTool(eraserMode);
-                          setEraserMenuOpen(true);
-                        } else {
-                          setEraserMenuOpen((v) => !v);
-                        }
-                      }}
-                      title="切換精準擦子或筆畫擦子"
-                    >
-                      <Eraser size={14} />
-                      {eraserMode === 'eraser-stroke' ? '筆畫擦子' : '精準擦子'}
-                      <ChevronDown size={13} />
-                    </button>
-
-                    {eraserMenuOpen && (
-                      <div className="tool-dropdown-menu" role="menu">
+                      {/* Eraser Dropdown */}
+                      <div ref={eraserMenuRef} className="tool-dropdown-wrap">
                         <button
-                          id="btn-tool-eraser-precision"
+                          id="btn-tool-eraser-dropdown"
                           type="button"
-                          role="menuitem"
-                          className={`tool-dropdown-item ${
-                            tool === 'eraser-precision' ? 'active' : ''
-                          }`}
+                          className={
+                            tool === 'eraser-precision' || tool === 'eraser-stroke' ? 'active' : ''
+                          }
                           onClick={() => {
-                            setEraserMode('eraser-precision');
-                            setTool('eraser-precision');
-                            setEraserMenuOpen(false);
+                            if (tool !== 'eraser-precision' && tool !== 'eraser-stroke') {
+                              setTool(eraserMode);
+                              setEraserMenuOpen(true);
+                            } else {
+                              setEraserMenuOpen((v) => !v);
+                            }
                           }}
+                          title="切換精準擦子或筆畫擦子"
                         >
-                          <strong>
-                            <Eraser size={13} /> 精準擦子
-                          </strong>
-                          <small>只擦除碰到的局部筆跡，其餘段落保留</small>
+                          <Eraser size={14} />
+                          {eraserMode === 'eraser-stroke' ? '筆畫擦子' : '精準擦子'}
+                          <ChevronDown size={13} />
                         </button>
 
-                        <div className="tool-dropdown-sizes">
-                          <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>精準擦子粗細</span>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            {[
-                              { label: '小', px: 10 },
-                              { label: '中', px: 18 },
-                              { label: '大', px: 30 },
-                            ].map((sz) => (
-                              <button
-                                key={sz.px}
-                                type="button"
-                                className={`btn btn-sm ${
-                                  eraserSizePx === sz.px ? 'btn-soft' : ''
-                                }`}
-                                style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
-                                onClick={() => {
-                                  setEraserSizePx(sz.px);
-                                  setEraserMode('eraser-precision');
-                                  setTool('eraser-precision');
-                                }}
-                              >
-                                {sz.label}
-                              </button>
-                            ))}
+                        {eraserMenuOpen && (
+                          <div className="tool-dropdown-menu" role="menu">
+                            <button
+                              id="btn-tool-eraser-precision"
+                              type="button"
+                              role="menuitem"
+                              className={`tool-dropdown-item ${
+                                tool === 'eraser-precision' ? 'active' : ''
+                              }`}
+                              onClick={() => {
+                                setEraserMode('eraser-precision');
+                                setTool('eraser-precision');
+                                setEraserMenuOpen(false);
+                              }}
+                            >
+                              <strong>
+                                <Eraser size={13} /> 精準擦子
+                              </strong>
+                              <small>只擦除碰到的局部筆跡，其餘段落保留</small>
+                            </button>
+
+                            <div className="tool-dropdown-sizes">
+                              <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>精準擦子粗細</span>
+                              <div style={{ display: 'flex', gap: 4 }}>
+                                {[
+                                  { label: '小', px: 10 },
+                                  { label: '中', px: 18 },
+                                  { label: '大', px: 30 },
+                                ].map((sz) => (
+                                  <button
+                                    key={sz.px}
+                                    type="button"
+                                    className={`btn btn-sm ${
+                                      eraserSizePx === sz.px ? 'btn-soft' : ''
+                                    }`}
+                                    style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                                    onClick={() => {
+                                      setEraserSizePx(sz.px);
+                                      setEraserMode('eraser-precision');
+                                      setTool('eraser-precision');
+                                    }}
+                                  >
+                                    {sz.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <button
+                              id="btn-tool-eraser-stroke"
+                              type="button"
+                              role="menuitem"
+                              className={`tool-dropdown-item ${
+                                tool === 'eraser-stroke' ? 'active' : ''
+                              }`}
+                              onClick={() => {
+                                setEraserMode('eraser-stroke');
+                                setTool('eraser-stroke');
+                                setEraserMenuOpen(false);
+                              }}
+                            >
+                              <strong>
+                                <MousePointer2 size={13} /> 筆畫擦子
+                              </strong>
+                              <small>滑過線條即整筆快速刪除</small>
+                            </button>
                           </div>
-                        </div>
+                        )}
+                      </div>
 
-                        <button
-                          id="btn-tool-eraser-stroke"
-                          type="button"
-                          role="menuitem"
-                          className={`tool-dropdown-item ${
-                            tool === 'eraser-stroke' ? 'active' : ''
-                          }`}
-                          onClick={() => {
-                            setEraserMode('eraser-stroke');
-                            setTool('eraser-stroke');
-                            setEraserMenuOpen(false);
-                          }}
-                        >
-                          <strong>
-                            <MousePointer2 size={13} /> 筆畫擦子
-                          </strong>
-                          <small>滑過線條即整筆快速刪除</small>
-                        </button>
+                      <button
+                        type="button"
+                        className={tool === 'pin' ? 'active' : ''}
+                        onClick={() => {
+                          setTool('pin');
+                          setEraserMenuOpen(false);
+                        }}
+                        title="點擊文件釘選討論評論"
+                      >
+                        <MapPin size={14} /> 釘選評論
+                      </button>
+                    </div>
+
+                    {(tool === 'pen' || tool === 'highlight') && (
+                      <div className="toolbar-group" style={{ gap: 4 }}>
+                        {STROKE_COLORS.map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            className={`color-swatch ${color === c ? 'active' : ''}`}
+                            style={{ background: c }}
+                            onClick={() => setColor(c)}
+                            aria-label={`選擇顏色 ${c}`}
+                          />
+                        ))}
                       </div>
                     )}
-                  </div>
 
-                  <button
-                    type="button"
-                    className={tool === 'pin' ? 'active' : ''}
-                    onClick={() => {
-                      setTool('pin');
-                      setEraserMenuOpen(false);
-                    }}
-                    title="點擊文件釘選討論評論"
-                  >
-                    <MapPin size={14} /> 釘選評論
-                  </button>
-                </div>
-
-                {(tool === 'pen' || tool === 'highlight') && (
-                  <div className="toolbar-group" style={{ gap: 4 }}>
-                    {STROKE_COLORS.map((c) => (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      onClick={handleUndoMine}
+                      title="復原我的上一筆標註"
+                    >
+                      <Undo2 size={14} />
+                    </button>
+                    {isHost && (
                       <button
-                        key={c}
                         type="button"
-                        className={`color-swatch ${color === c ? 'active' : ''}`}
-                        style={{ background: c }}
-                        onClick={() => setColor(c)}
-                        aria-label={`選擇顏色 ${c}`}
-                      />
-                    ))}
-                  </div>
+                        className="btn btn-sm btn-icon"
+                        onClick={handleClearPage}
+                        title="（僅主持人）清空本頁所有標註"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span className="badge badge-amber" title="主持人已鎖定白板標註與雷射筆，目前僅供瀏覽">
+                    <Lock size={11} /> 白板已鎖定（僅瀏覽）
+                  </span>
                 )}
 
                 <button
                   type="button"
-                  className="btn btn-sm btn-icon"
-                  onClick={handleUndoMine}
-                  title="復原我的上一筆標註"
+                  className="btn btn-sm"
+                  onClick={handleExportAnnotatedPng}
+                  title="將目前這頁文件連同所有畫筆標註與釘選評論匯出為 PNG 圖片"
                 >
-                  <Undo2 size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-icon"
-                  onClick={handleClearPage}
-                  title="清空本頁所有標註"
-                >
-                  <Trash2 size={14} />
+                  <Camera size={14} /> 匯出標註圖
                 </button>
               </>
+            )}
+
+            {activeDoc && isHost && (
+              <button
+                id="btn-toggle-annotations-lock"
+                type="button"
+                className={`btn btn-sm ${annotationsLocked ? 'btn-danger' : ''}`}
+                onClick={() =>
+                  socket?.emit('room:annotations-lock', {
+                    annotationsLocked: !annotationsLocked,
+                  })
+                }
+                title="鎖定後僅主持人可畫筆標註、雷射筆、釘選評論與反白 Excel，防止他人亂畫"
+              >
+                {annotationsLocked ? <Lock size={13} /> : <Unlock size={13} />}
+                {annotationsLocked ? '白板已鎖定' : '鎖定白板'}
+              </button>
             )}
 
             <button
@@ -1595,16 +1774,26 @@ export default function DocumentStage({
             </div>
           </div>
         ) : isSpreadsheet ? (
-          <ExcelViewer
-            doc={activeDoc}
-            token={token}
-            socket={socket}
-            annotations={pageAnnotations}
-            activeSheetIndex={displayedPage}
-            onSheetChange={goToPage}
-            onSheetCount={setNumPages}
-            zoom={zoom}
-          />
+          <Suspense
+            fallback={
+              <div className="excel-shell" style={{ alignItems: 'center', justifyContent: 'center', padding: 48 }}>
+                <div style={{ fontSize: 14, color: 'var(--ink-secondary)' }}>正在載入試算表檢視器...</div>
+              </div>
+            }
+          >
+            <ExcelViewer
+              doc={activeDoc}
+              token={token}
+              socket={socket}
+              annotations={pageAnnotations}
+              canAnnotate={canAnnotate}
+              isHost={isHost}
+              activeSheetIndex={displayedPage}
+              onSheetChange={goToPage}
+              onSheetCount={setNumPages}
+              zoom={zoom}
+            />
+          </Suspense>
         ) : (
           <div
             ref={frameRef}
@@ -1803,10 +1992,10 @@ export default function DocumentStage({
                         left: `${pinX * 100}%`,
                         top: `${pinY * 100}%`,
                       }}
-                      title="按住拖曳可調整評論位置"
+                      title={canAnnotate ? '按住拖曳可調整評論位置' : undefined}
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        if (e.target?.closest?.('button')) return;
+                        if (!canAnnotate || e.target?.closest?.('button')) return;
                         const pt = getNormalizedPoint(e);
                         if (!pt) return;
                         e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -1874,8 +2063,10 @@ export default function DocumentStage({
                           </strong>
                           <span>{pin.data?.text}</span>
                         </div>
-                        {pin.authorDepartment === me.department &&
-                          pin.authorName === me.name && (
+                        {(isHost ||
+                          (canAnnotate &&
+                            pin.authorDepartment === me.department &&
+                            pin.authorName === me.name)) && (
                             <button
                               type="button"
                               className="btn btn-ghost btn-icon"

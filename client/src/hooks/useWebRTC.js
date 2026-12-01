@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { uploadRecordingBlob } from '../utils/api.js';
+import { fetchRtcConfig, uploadRecordingBlob } from '../utils/api.js';
 
-const ICE_SERVERS = {
+const DEFAULT_ICE_SERVERS = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -14,10 +14,12 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const [localStream, setLocalStream] = useState(null);
   const [micOn, setMicOn] = useState(false);
   const [camOn, setCamOn] = useState(false);
+  const [screenOn, setScreenOn] = useState(false);
   const [remoteStreams, setRemoteStreams] = useState({});
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
 
+  const rtcConfigRef = useRef(DEFAULT_ICE_SERVERS);
   const localStreamRef = useRef(null);
   const participantsRef = useRef(participants);
   const peersRef = useRef(new Map());
@@ -33,6 +35,22 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const recordedChunksRef = useRef([]);
   const recordStartRef = useRef(0);
   const recordTimerRef = useRef(null);
+
+  // Hydrate server ICE/TURN config once (supports corporate firewall traversal when TURN env is set)
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetchRtcConfig(token)
+      .then((cfg) => {
+        if (!cancelled && Array.isArray(cfg?.iceServers) && cfg.iceServers.length > 0) {
+          rtcConfigRef.current = { iceServers: cfg.iceServers };
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   useEffect(() => {
     participantsRef.current = participants;
@@ -115,7 +133,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       if (peersRef.current.has(targetSocketId)) {
         return peersRef.current.get(targetSocketId);
       }
-      const pc = new RTCPeerConnection(ICE_SERVERS);
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
 
       // Attach any existing local audio/video tracks immediately
       if (localStreamRef.current) {
@@ -357,11 +375,22 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       });
     };
 
+    const handleForceMute = ({ by }) => {
+      const existing = localStreamRef.current;
+      const audioTrack = existing?.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.enabled = false;
+      }
+      setMicOn(false);
+      onToast?.(`主持人 ${by || ''} 已將您的麥克風靜音。`, 'info');
+    };
+
     socket.on('peer:joined', handlePeerJoined);
     socket.on('webrtc:offer', handleOffer);
     socket.on('webrtc:answer', handleAnswer);
     socket.on('webrtc:ice-candidate', handleIceCandidate);
     socket.on('peer:left', handlePeerLeft);
+    socket.on('media:force-mute', handleForceMute);
 
     return () => {
       socket.off('peer:joined', handlePeerJoined);
@@ -369,8 +398,9 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       socket.off('webrtc:answer', handleAnswer);
       socket.off('webrtc:ice-candidate', handleIceCandidate);
       socket.off('peer:left', handlePeerLeft);
+      socket.off('media:force-mute', handleForceMute);
     };
-  }, [socket, createPeerConnection, sendOfferToPeer, flushPendingCandidates]);
+  }, [socket, createPeerConnection, sendOfferToPeer, flushPendingCandidates, onToast]);
 
   const ensureLocalMedia = useCallback(
     async ({ audio, video }) => {
@@ -431,18 +461,28 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     return false;
   }, [ensureLocalMedia, socket]);
 
+  const stopVideoTrack = useCallback(async () => {
+    const existing = localStreamRef.current;
+    if (!existing) return;
+    const videoTracks = existing.getVideoTracks();
+    for (const vt of videoTracks) {
+      vt.onended = null;
+      vt.stop();
+      existing.removeTrack(vt);
+    }
+    const updated = new MediaStream(existing.getTracks());
+    localStreamRef.current = updated;
+    setLocalStream(updated);
+    await syncTracksToPeers(updated);
+  }, [syncTracksToPeers]);
+
   const toggleCam = useCallback(async () => {
     const existing = localStreamRef.current;
     const videoTrack = existing?.getVideoTracks()[0];
-    if (videoTrack && camOn) {
-      videoTrack.stop();
-      existing.removeTrack(videoTrack);
-      const updated = new MediaStream(existing.getTracks());
-      localStreamRef.current = updated;
-      setLocalStream(updated);
+    if (videoTrack && camOn && !screenOn) {
+      await stopVideoTrack();
       setCamOn(false);
-      socket?.emit('media:state', { camOn: false });
-      await syncTracksToPeers(updated);
+      socket?.emit('media:state', { camOn: false, screenOn: false });
       return false;
     }
     const stream = await ensureLocalMedia({
@@ -450,12 +490,69 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       video: { width: { ideal: 640 }, height: { ideal: 360 } },
     });
     if (stream) {
+      setScreenOn(false);
       setCamOn(true);
-      socket?.emit('media:state', { camOn: true });
+      socket?.emit('media:state', { camOn: true, screenOn: false });
       return true;
     }
     return false;
-  }, [camOn, ensureLocalMedia, syncTracksToPeers, socket]);
+  }, [camOn, screenOn, ensureLocalMedia, stopVideoTrack, socket]);
+
+  const toggleScreenShare = useCallback(async () => {
+    if (screenOn) {
+      await stopVideoTrack();
+      setScreenOn(false);
+      setCamOn(false);
+      socket?.emit('media:state', { screenOn: false, camOn: false });
+      return false;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      onToast?.('目前瀏覽器不支援螢幕分享（建議使用電腦版 Chrome / Edge / Safari）。', 'error');
+      return false;
+    }
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: 'always' },
+        audio: false,
+      });
+      const screenTrack = displayStream.getVideoTracks()[0];
+      if (!screenTrack) return false;
+
+      const existing = localStreamRef.current;
+      let nextStream;
+      if (existing) {
+        for (const old of existing.getVideoTracks()) {
+          old.onended = null;
+          old.stop();
+          existing.removeTrack(old);
+        }
+        existing.addTrack(screenTrack);
+        nextStream = new MediaStream(existing.getTracks());
+      } else {
+        nextStream = new MediaStream([screenTrack]);
+      }
+
+      screenTrack.onended = () => {
+        stopVideoTrack();
+        setScreenOn(false);
+        setCamOn(false);
+        socket?.emit('media:state', { screenOn: false, camOn: false });
+      };
+
+      localStreamRef.current = nextStream;
+      setLocalStream(nextStream);
+      setCamOn(false);
+      setScreenOn(true);
+      socket?.emit('media:state', { screenOn: true, camOn: false });
+      await syncTracksToPeers(nextStream);
+      return true;
+    } catch (err) {
+      if (err?.name !== 'AbortError' && err?.name !== 'NotAllowedError') {
+        onToast?.(`無法啟動螢幕分享：${err.message || err.name}`, 'error');
+      }
+      return false;
+    }
+  }, [screenOn, stopVideoTrack, syncTracksToPeers, socket, onToast]);
 
   const startRecording = useCallback(async () => {
     if (isRecording) return false;
@@ -611,10 +708,12 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     remoteStreams,
     micOn,
     camOn,
+    screenOn,
     isRecording,
     recordingSeconds,
     toggleMic,
     toggleCam,
+    toggleScreenShare,
     startRecording,
     stopRecording,
   };

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import Lobby from './components/Lobby.jsx';
-import MeetingRoom from './components/MeetingRoom.jsx';
 import { loadSession, saveSession } from './utils/api.js';
+
+const MeetingRoom = lazy(() => import('./components/MeetingRoom.jsx'));
 
 function getRoomCodeFromUrl() {
   try {
@@ -47,7 +48,25 @@ export default function App() {
   }, []);
 
   if (session?.token && session?.room?.code) {
-    return <MeetingRoom session={session} onLeave={handleLeaveRoom} />;
+    return (
+      <Suspense
+        fallback={
+          <div
+            style={{
+              height: '100vh',
+              display: 'grid',
+              placeItems: 'center',
+              color: 'var(--ink-secondary)',
+              fontSize: 14,
+            }}
+          >
+            正在載入會議同步室...
+          </div>
+        }
+      >
+        <MeetingRoom session={session} onLeave={handleLeaveRoom} />
+      </Suspense>
+    );
   }
 
   return <Lobby initialRoomCode={inviteCode} onEnterRoom={handleEnterRoom} />;

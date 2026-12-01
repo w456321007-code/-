@@ -1,4 +1,6 @@
 const SESSION_KEY = 'docmeet_active_session_v1';
+const USER_PROFILE_KEY = 'docmeet_user_profile_v1';
+const HOST_KEYS_STORAGE = 'docmeet_host_keys_v1';
 const AI_CONFIG_KEY = 'docmeet_ai_config_v3';
 const PREV_AI_CONFIG_KEY = 'docmeet_ai_config_v2';
 const LEGACY_AI_CONFIG_KEY = 'docmeet_ai_config_v1';
@@ -74,6 +76,60 @@ export function defaultAiConfig() {
   };
 }
 
+export function saveUserProfile({ department, name }) {
+  try {
+    localStorage.setItem(
+      USER_PROFILE_KEY,
+      JSON.stringify({
+        department: String(department || '').trim(),
+        name: String(name || '').trim(),
+      }),
+    );
+  } catch {
+    // ignore private browsing quota errors
+  }
+}
+
+export function loadUserProfile() {
+  try {
+    const raw = localStorage.getItem(USER_PROFILE_KEY);
+    if (!raw) return { department: '', name: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      department: String(parsed?.department || ''),
+      name: String(parsed?.name || ''),
+    };
+  } catch {
+    return { department: '', name: '' };
+  }
+}
+
+export function saveHostKey(roomCode, hostKey) {
+  if (!roomCode || !hostKey) return;
+  try {
+    const map = JSON.parse(localStorage.getItem(HOST_KEYS_STORAGE) || '{}');
+    map[String(roomCode).toUpperCase()] = hostKey;
+    // Keep only the latest 30 rooms
+    const keys = Object.keys(map);
+    if (keys.length > 30) {
+      delete map[keys[0]];
+    }
+    localStorage.setItem(HOST_KEYS_STORAGE, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadHostKey(roomCode) {
+  if (!roomCode) return '';
+  try {
+    const map = JSON.parse(localStorage.getItem(HOST_KEYS_STORAGE) || '{}');
+    return String(map[String(roomCode).toUpperCase()] || '');
+  } catch {
+    return '';
+  }
+}
+
 export function saveSession(session) {
   if (!session) {
     sessionStorage.removeItem(SESSION_KEY);
@@ -147,13 +203,24 @@ export async function fetchRecentRooms() {
   return parseJsonResponse(res);
 }
 
+export async function fetchRtcConfig(token) {
+  const res = await fetch('/api/rtc-config', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseJsonResponse(res);
+}
+
 export async function createRoom({ title, password, department, name, isListed = true }) {
   const res = await fetch('/api/rooms', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title, password, department, name, isListed }),
   });
-  return parseJsonResponse(res);
+  const data = await parseJsonResponse(res);
+  if (data?.room?.code && data?.hostKey) {
+    saveHostKey(data.room.code, data.hostKey);
+  }
+  return data;
 }
 
 export async function deleteRoom(code, token) {
@@ -166,10 +233,11 @@ export async function deleteRoom(code, token) {
 
 export async function joinRoom({ code, password, department, name }) {
   const cleanCode = code.trim().toUpperCase();
+  const hostKey = loadHostKey(cleanCode);
   const res = await fetch(`/api/rooms/${encodeURIComponent(cleanCode)}/join`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password, department, name }),
+    body: JSON.stringify({ password, department, name, hostKey }),
   });
   return parseJsonResponse(res);
 }

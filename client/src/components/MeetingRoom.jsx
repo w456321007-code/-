@@ -6,12 +6,18 @@ import {
   Circle,
   Copy,
   FileText,
+  Hand,
+  Lock,
   LogOut,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
+  PanelRight,
   Settings2,
   Square,
   Trash2,
+  Unlock,
   Users,
   Video,
   VideoOff,
@@ -50,6 +56,12 @@ export default function MeetingRoom({ session, onLeave }) {
   );
   const [syncedPage, setSyncedPage] = useState(initialRoom.currentPage || 1);
   const [hostSyncOnly, setHostSyncOnly] = useState(Boolean(initialRoom.hostSyncOnly));
+  const [isLocked, setIsLocked] = useState(Boolean(initialRoom.isLocked));
+  const [annotationsLocked, setAnnotationsLocked] = useState(
+    Boolean(initialRoom.annotationsLocked),
+  );
+  const [handRaised, setHandRaised] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [rotations, setRotations] = useState(initialRoom.rotations || {});
   const [annotations, setAnnotations] = useState([]);
   const [remoteCursors, setRemoteCursors] = useState({});
@@ -111,6 +123,8 @@ export default function MeetingRoom({ session, onLeave }) {
         setActiveDocumentId(data.room.activeDocumentId || data.documents?.[0]?.id || null);
         setSyncedPage(data.room.currentPage || 1);
         setHostSyncOnly(Boolean(data.room.hostSyncOnly));
+        setIsLocked(Boolean(data.room.isLocked));
+        setAnnotationsLocked(Boolean(data.room.annotationsLocked));
         setRotations(data.room.rotations || {});
         setAnnotations(data.annotations || []);
         setNotes(data.room.notes || '');
@@ -302,6 +316,38 @@ export default function MeetingRoom({ session, onLeave }) {
       setSummary(savedSummary);
     });
 
+    s.on('room:lock-updated', ({ isLocked: locked, by }) => {
+      setIsLocked(Boolean(locked));
+      pushToast(
+        locked
+          ? `${by} 已鎖定會議室，不再開放新成員加入`
+          : `${by} 已解除會議室鎖定，開放新成員憑密碼加入`,
+      );
+    });
+
+    s.on('room:annotations-lock-updated', ({ annotationsLocked: locked, by }) => {
+      setAnnotationsLocked(Boolean(locked));
+      pushToast(
+        locked
+          ? `${by} 已鎖定白板標註與反白功能（目前僅主持人可編輯）`
+          : `${by} 已解除白板鎖定，全員皆可進行標註與反白`,
+      );
+    });
+
+    s.on('participant:muted', ({ all, department: dep, name: targetName, by }) => {
+      if (all) {
+        pushToast(`${by} 已執行「全員靜音」`);
+      } else if (dep && targetName) {
+        pushToast(`${by} 已將 [${dep}] ${targetName} 靜音`);
+      }
+    });
+
+    s.on('participant:hand', ({ department: dep, name: speakerName, handRaised: raised }) => {
+      if (raised && dep && speakerName) {
+        pushToast(`✋ [${dep}] ${speakerName} 舉手請求發言`);
+      }
+    });
+
     s.on('room:closed', ({ by }) => {
       if (by !== `[${me.department}] ${me.name}`) {
         window.alert(`主持人 ${by} 已結束並刪除此會議室，所有暫存檔案已清除。`);
@@ -330,6 +376,27 @@ export default function MeetingRoom({ session, onLeave }) {
       s.disconnect();
     };
   }, [token, onLeave, pushToast]);
+
+  const handleToggleHand = useCallback(() => {
+    setHandRaised((prev) => {
+      const next = !prev;
+      socket?.emit('media:state', { handRaised: next });
+      return next;
+    });
+  }, [socket]);
+
+  const handleMuteParticipant = useCallback(
+    (target) => {
+      if (!target?.socketId || me.role !== 'host') return;
+      socket?.emit('participant:mute', { socketId: target.socketId });
+    },
+    [socket, me.role],
+  );
+
+  const handleMuteAll = useCallback(() => {
+    if (me.role !== 'host') return;
+    socket?.emit('participant:mute', { all: true });
+  }, [socket, me.role]);
 
   const handleKickParticipant = useCallback(
     (target) => {
@@ -476,6 +543,25 @@ export default function MeetingRoom({ session, onLeave }) {
             <Settings2 size={14} /> AI 設定
           </button>
 
+          {me.role === 'host' ? (
+            <button
+              id="btn-toggle-room-lock"
+              type="button"
+              className={`btn btn-sm ${isLocked ? 'btn-danger' : ''}`}
+              onClick={() => socket?.emit('room:lock', { isLocked: !isLocked })}
+              title="鎖定後新成員無法憑密碼進入，適合全員到齊後防止外人干擾"
+            >
+              {isLocked ? <Lock size={13} /> : <Unlock size={13} />}
+              {isLocked ? '房間已鎖定' : '鎖定房間'}
+            </button>
+          ) : (
+            isLocked && (
+              <span className="badge badge-danger" style={{ fontSize: 11.5 }}>
+                <Lock size={11} /> 已鎖房
+              </span>
+            )
+          )}
+
           {me.role === 'host' && (
             <button
               id="btn-delete-room"
@@ -488,6 +574,15 @@ export default function MeetingRoom({ session, onLeave }) {
               <Trash2 size={14} /> 結束並刪除房間
             </button>
           )}
+
+          <button
+            type="button"
+            className={`btn btn-sm mobile-sidebar-toggle ${mobileSidebarOpen ? 'btn-primary' : ''}`}
+            onClick={() => setMobileSidebarOpen((v) => !v)}
+            title="開啟或收合逐字稿、討論與成員側欄"
+          >
+            <PanelRight size={14} /> 側欄
+          </button>
         </div>
       </header>
 
@@ -499,6 +594,7 @@ export default function MeetingRoom({ session, onLeave }) {
               participants={participants}
               mySocketId={socket?.id}
               isHost={me.role === 'host'}
+              onMuteParticipant={handleMuteParticipant}
               onKickParticipant={handleKickParticipant}
               localStream={webrtc.localStream}
               remoteStreams={webrtc.remoteStreams}
@@ -515,6 +611,7 @@ export default function MeetingRoom({ session, onLeave }) {
             syncedPage={syncedPage}
             onSyncedPageChange={setSyncedPage}
             hostSyncOnly={hostSyncOnly}
+            annotationsLocked={annotationsLocked}
             rotations={rotations}
             onRotationsChange={setRotations}
             annotations={annotations}
@@ -553,6 +650,33 @@ export default function MeetingRoom({ session, onLeave }) {
             >
               {webrtc.camOn ? <Video size={16} /> : <VideoOff size={16} />}
               {webrtc.camOn ? '視訊已開' : '開啟視訊'}
+            </button>
+
+            <button
+              id="btn-toggle-screen"
+              type="button"
+              className={`dock-btn ${webrtc.screenOn ? 'active' : ''}`}
+              onClick={webrtc.toggleScreenShare}
+              title="分享電腦螢幕或特定視窗給全房觀看（點擊視訊框可放大）"
+            >
+              {webrtc.screenOn ? <MonitorOff size={16} /> : <MonitorUp size={16} />}
+              {webrtc.screenOn ? '停止分享螢幕' : '分享螢幕'}
+            </button>
+
+            <button
+              id="btn-toggle-hand"
+              type="button"
+              className={`dock-btn ${handRaised ? 'active' : ''}`}
+              style={
+                handRaised
+                  ? { background: '#fef3c7', borderColor: '#d97706', color: '#92400e' }
+                  : undefined
+              }
+              onClick={handleToggleHand}
+              title="舉手示意主持人請求發言"
+            >
+              <Hand size={16} />
+              {handRaised ? '已舉手（點擊放下）' : '舉手發言'}
             </button>
 
             <button
@@ -605,6 +729,13 @@ export default function MeetingRoom({ session, onLeave }) {
           </footer>
         </main>
 
+        {mobileSidebarOpen && (
+          <div
+            className="sidebar-backdrop"
+            onClick={() => setMobileSidebarOpen(false)}
+          />
+        )}
+
         <RightSidebar
           room={room}
           me={me}
@@ -613,8 +744,12 @@ export default function MeetingRoom({ session, onLeave }) {
           participants={participants}
           participantsHistory={participantsHistory}
           kickedList={kickedList}
+          onMuteParticipant={handleMuteParticipant}
+          onMuteAll={handleMuteAll}
           onKickParticipant={handleKickParticipant}
           onUnbanParticipant={handleUnbanParticipant}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
           transcripts={transcripts}
           recordings={recordings}
           messages={messages}

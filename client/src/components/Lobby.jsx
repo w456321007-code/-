@@ -14,7 +14,13 @@ import {
   User,
   Users,
 } from 'lucide-react';
-import { createRoom, fetchRecentRooms, joinRoom } from '../utils/api.js';
+import {
+  createRoom,
+  fetchRecentRooms,
+  joinRoom,
+  loadUserProfile,
+  saveUserProfile,
+} from '../utils/api.js';
 
 function formatRelativeTime(iso) {
   if (!iso) return '';
@@ -27,28 +33,36 @@ function formatRelativeTime(iso) {
 }
 
 export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
+  const initialProfile = loadUserProfile();
   const [mode, setMode] = useState(initialRoomCode ? 'join' : 'create');
   const [title, setTitle] = useState('');
   const [roomCode, setRoomCode] = useState(initialRoomCode);
   const [password, setPassword] = useState('');
-  const [department, setDepartment] = useState('');
-  const [name, setName] = useState('');
+  const [department, setDepartment] = useState(initialProfile.department);
+  const [name, setName] = useState(initialProfile.name);
   const [isListed, setIsListed] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [recentRooms, setRecentRooms] = useState([]);
   const [refreshingRooms, setRefreshingRooms] = useState(false);
+  const [serverWaking, setServerWaking] = useState(false);
 
   const passwordInputRef = useRef(null);
 
   const refreshRooms = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshingRooms(true);
+    let wakeTimer = null;
+    if (!showSpinner) {
+      wakeTimer = window.setTimeout(() => setServerWaking(true), 1500);
+    }
     try {
       const res = await fetchRecentRooms();
       setRecentRooms(res.rooms || []);
+      setServerWaking(false);
     } catch {
       // ignore transient network errors
     } finally {
+      if (wakeTimer) clearTimeout(wakeTimer);
       if (showSpinner) setRefreshingRooms(false);
     }
   }, []);
@@ -92,6 +106,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
       return;
     }
 
+    saveUserProfile({ department, name });
     setLoading(true);
     try {
       if (mode === 'create') {
@@ -146,7 +161,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
           <h1>讓跨單位討論聚焦在同一份文件上</h1>
           <p className="lead">
             開啟加密會議室，與會者輸入密碼並登記單位與名稱即可加入。所有人同步檢視
-            PDF、簡報與共筆文件，會議過程自動錄音並整理成帶發言單位標記的逐字稿與會議紀要。
+            PDF、簡報、Word、Excel 與共筆文件，會議過程自動錄音並整理成帶發言單位標記的逐字稿與會議紀要。
           </p>
 
           {/* Prominent Active & Cached Rooms Directory */}
@@ -171,7 +186,11 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
               </div>
             </div>
 
-            {recentRooms.length === 0 ? (
+            {serverWaking ? (
+              <div style={{ fontSize: 13, color: 'var(--amber)', padding: '10px 4px', fontWeight: 600 }}>
+                正在喚醒雲端伺服器中，初次啟動約需 15～30 秒，請稍候...
+              </div>
+            ) : recentRooms.length === 0 ? (
               <div style={{ fontSize: 13, color: 'var(--ink-muted)', padding: '10px 4px' }}>
                 目前尚無公開暫存的會議室，可直接於右側建立新會議（設為公開的房間會即時出現在這裡，仍需密碼才能進入）。
               </div>
@@ -187,6 +206,11 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                         <span className="recent-title">{r.title}</span>
+                        {r.isLocked && (
+                          <span className="badge badge-danger" style={{ fontSize: 11 }}>
+                            <Lock size={10} /> 已鎖定
+                          </span>
+                        )}
                         {r.onlineCount > 0 ? (
                           <span className="badge badge-accent" style={{ fontSize: 11 }}>
                             進行中 · {r.onlineCount} 人

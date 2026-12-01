@@ -1,14 +1,24 @@
-import { useEffect, useRef } from 'react';
-import { Mic, MicOff, UserX, VideoOff } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Hand, Maximize2, Mic, MicOff, MonitorUp, UserX, VideoOff, X } from 'lucide-react';
 
-function MediaTile({ participant, stream, isLocal, canKick, onKick }) {
+function MediaTile({
+  participant,
+  stream,
+  isLocal,
+  canModerate,
+  onMute,
+  onKick,
+  onSpotlight,
+}) {
   const videoRef = useRef(null);
   const audioRef = useRef(null);
 
   const videoTracks = stream
     ? stream.getVideoTracks().filter((t) => t.readyState === 'live')
     : [];
-  const hasVideo = videoTracks.length > 0 && (isLocal ? true : participant.camOn !== false);
+  const hasVideo =
+    videoTracks.length > 0 &&
+    (isLocal ? true : participant.camOn !== false || participant.screenOn === true);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -32,18 +42,63 @@ function MediaTile({ participant, stream, isLocal, canKick, onKick }) {
   const initials = (participant.name || '?').slice(0, 2);
 
   return (
-    <div className={`participant-tile ${participant.isSpeaking ? 'speaking' : ''}`}>
-      {canKick && (
-        <button
-          type="button"
-          className="tile-kick-btn"
-          onClick={() => onKick?.(participant)}
-          title={`將 [${participant.department}] ${participant.name} 移出會議室`}
-          aria-label={`移出 ${participant.name}`}
-        >
-          <UserX size={13} />
-        </button>
+    <div
+      className={`participant-tile ${participant.isSpeaking ? 'speaking' : ''} ${
+        participant.handRaised ? 'hand-raised' : ''
+      }`}
+    >
+      {/* Top-left badges: hand raised / screen sharing */}
+      {(participant.handRaised || participant.screenOn) && (
+        <div className="tile-top-badges">
+          {participant.handRaised && (
+            <span className="tile-badge tile-badge-hand" title="舉手請求發言">
+              <Hand size={11} /> 舉手
+            </span>
+          )}
+          {participant.screenOn && (
+            <span className="tile-badge tile-badge-screen" title="正在分享螢幕">
+              <MonitorUp size={11} /> 螢幕
+            </span>
+          )}
+        </div>
       )}
+
+      {/* Top-right action buttons */}
+      <div className="tile-actions">
+        {hasVideo && (
+          <button
+            type="button"
+            className="tile-action-btn"
+            onClick={() => onSpotlight?.({ participant, stream, isLocal })}
+            title="放大檢視畫面"
+            aria-label="放大檢視畫面"
+          >
+            <Maximize2 size={12} />
+          </button>
+        )}
+        {canModerate && participant.micOn && (
+          <button
+            type="button"
+            className="tile-action-btn"
+            onClick={() => onMute?.(participant)}
+            title={`將 [${participant.department}] ${participant.name} 靜音`}
+            aria-label={`靜音 ${participant.name}`}
+          >
+            <MicOff size={12} />
+          </button>
+        )}
+        {canModerate && (
+          <button
+            type="button"
+            className="tile-action-btn danger"
+            onClick={() => onKick?.(participant)}
+            title={`將 [${participant.department}] ${participant.name} 移出會議室`}
+            aria-label={`移出 ${participant.name}`}
+          >
+            <UserX size={12} />
+          </button>
+        )}
+      </div>
 
       {hasVideo ? (
         <video
@@ -51,6 +106,8 @@ function MediaTile({ participant, stream, isLocal, canKick, onKick }) {
           autoPlay
           playsInline
           muted
+          style={participant.screenOn ? { objectFit: 'contain', background: '#0f172a' } : undefined}
+          onClick={() => onSpotlight?.({ participant, stream, isLocal })}
           onLoadedMetadata={(e) => e.currentTarget.play?.().catch(() => {})}
         />
       ) : (
@@ -75,8 +132,58 @@ function MediaTile({ participant, stream, isLocal, canKick, onKick }) {
           ) : (
             <MicOff size={12} color="#f87171" />
           )}
-          {!participant.camOn && <VideoOff size={12} color="#cbd5e1" />}
+          {!participant.camOn && !participant.screenOn && <VideoOff size={12} color="#cbd5e1" />}
         </span>
+      </div>
+    </div>
+  );
+}
+
+function SpotlightModal({ spotlight, onClose }) {
+  const videoRef = useRef(null);
+  useEffect(() => {
+    const el = videoRef.current;
+    if (el && spotlight?.stream) {
+      el.srcObject = spotlight.stream;
+      el.play?.().catch(() => {});
+    }
+  }, [spotlight]);
+
+  if (!spotlight) return null;
+  const { participant, isLocal } = spotlight;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card"
+        style={{ maxWidth: 'min(92vw, 1080px)', background: '#0f172a', borderColor: '#334155' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-header" style={{ color: '#f8fafc', borderColor: '#334155' }}>
+          <h2 style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15 }}>
+            {participant.screenOn && <MonitorUp size={16} color="#5eead4" />}
+            [{participant.department}] {participant.name}
+            {isLocal ? ' (我)' : ''}
+            {participant.screenOn ? ' — 螢幕分享中' : ''}
+          </h2>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ color: '#e2e8f0' }}
+            onClick={onClose}
+          >
+            <X size={16} /> 關閉
+          </button>
+        </div>
+        <div style={{ padding: 12, display: 'flex', justifyContent: 'center', background: '#020617' }}>
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            style={{ maxWidth: '100%', maxHeight: '76vh', borderRadius: 8, objectFit: 'contain' }}
+          />
+        </div>
       </div>
     </div>
   );
@@ -86,29 +193,56 @@ export default function VideoStrip({
   participants,
   mySocketId,
   isHost = false,
+  onMuteParticipant,
   onKickParticipant,
   localStream,
   remoteStreams,
 }) {
+  const [spotlightSocketId, setSpotlightSocketId] = useState(null);
+
   if (!participants.length) return null;
 
+  const spotlightParticipant = spotlightSocketId
+    ? participants.find((p) => p.socketId === spotlightSocketId)
+    : null;
+  const spotlightStream = spotlightParticipant
+    ? spotlightParticipant.socketId === mySocketId
+      ? localStream
+      : remoteStreams[spotlightParticipant.socketId]
+    : null;
+
   return (
-    <div className="video-strip" aria-label="與會者語音與視訊列">
-      {participants.map((p) => {
-        const isLocal = p.socketId === mySocketId;
-        const stream = isLocal ? localStream : remoteStreams[p.socketId];
-        const canKick = Boolean(isHost && !isLocal && p.role !== 'host');
-        return (
-          <MediaTile
-            key={p.socketId}
-            participant={p}
-            stream={stream}
-            isLocal={isLocal}
-            canKick={canKick}
-            onKick={onKickParticipant}
-          />
-        );
-      })}
-    </div>
+    <>
+      <div className="video-strip" aria-label="與會者語音與視訊列">
+        {participants.map((p) => {
+          const isLocal = p.socketId === mySocketId;
+          const stream = isLocal ? localStream : remoteStreams[p.socketId];
+          const canModerate = Boolean(isHost && !isLocal && p.role !== 'host');
+          return (
+            <MediaTile
+              key={p.socketId}
+              participant={p}
+              stream={stream}
+              isLocal={isLocal}
+              canModerate={canModerate}
+              onMute={onMuteParticipant}
+              onKick={onKickParticipant}
+              onSpotlight={() => setSpotlightSocketId(p.socketId)}
+            />
+          );
+        })}
+      </div>
+
+      {spotlightParticipant && spotlightStream && (
+        <SpotlightModal
+          spotlight={{
+            participant: spotlightParticipant,
+            stream: spotlightStream,
+            isLocal: spotlightParticipant.socketId === mySocketId,
+          }}
+          onClose={() => setSpotlightSocketId(null)}
+        />
+      )}
+    </>
   );
 }

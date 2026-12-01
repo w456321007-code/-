@@ -132,13 +132,14 @@ export function createRoom({
   passwordHash,
   hostDepartment,
   hostName,
+  hostKey = '',
   defaultNotes,
   isListed = true,
 }) {
   const now = new Date().toISOString();
   const stmt = db.prepare(`
-    INSERT INTO rooms (code, title, password_hash, host_department, host_name, is_listed, notes, notes_updated_by, notes_updated_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO rooms (code, title, password_hash, host_department, host_name, host_key, is_listed, notes, notes_updated_by, notes_updated_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     code,
@@ -146,6 +147,7 @@ export function createRoom({
     passwordHash,
     hostDepartment,
     hostName,
+    hostKey,
     isListed ? 1 : 0,
     defaultNotes,
     `[${hostDepartment}] ${hostName}`,
@@ -167,6 +169,7 @@ export function listRecentRooms(limit = 12) {
          r.title,
          r.host_department,
          r.host_name,
+         r.is_locked,
          r.created_at,
          (SELECT COUNT(*) FROM documents d WHERE d.room_code = r.code) AS doc_count,
          (SELECT COUNT(*) FROM transcripts t WHERE t.room_code = r.code) AS transcript_count
@@ -223,6 +226,9 @@ for (const sql of [
   'ALTER TABLE rooms ADD COLUMN host_sync_only INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE rooms ADD COLUMN is_listed INTEGER NOT NULL DEFAULT 1',
   "ALTER TABLE rooms ADD COLUMN rotations_json TEXT NOT NULL DEFAULT '{}'",
+  "ALTER TABLE rooms ADD COLUMN host_key TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE rooms ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE rooms ADD COLUMN annotations_locked INTEGER NOT NULL DEFAULT 0',
 ]) {
   try {
     db.exec(sql);
@@ -247,6 +253,22 @@ export function updateRoomHostSyncOnly(roomCode, hostSyncOnly) {
     roomCode,
   );
   return Boolean(hostSyncOnly);
+}
+
+export function updateRoomLocked(roomCode, isLocked) {
+  db.prepare(`UPDATE rooms SET is_locked = ? WHERE code = ?`).run(
+    isLocked ? 1 : 0,
+    roomCode,
+  );
+  return Boolean(isLocked);
+}
+
+export function updateRoomAnnotationsLocked(roomCode, annotationsLocked) {
+  db.prepare(`UPDATE rooms SET annotations_locked = ? WHERE code = ?`).run(
+    annotationsLocked ? 1 : 0,
+    roomCode,
+  );
+  return Boolean(annotationsLocked);
 }
 
 export function updateRoomRotation(roomCode, documentId, page, rotation) {
@@ -532,6 +554,13 @@ export function updateTranscript(roomCode, id, { text, tag }) {
   return formatTranscript(
     db.prepare('SELECT * FROM transcripts WHERE id = ?').get(id),
   );
+}
+
+export function getTranscriptById(roomCode, id) {
+  const row = db
+    .prepare('SELECT * FROM transcripts WHERE room_code = ? AND id = ?')
+    .get(roomCode, id);
+  return formatTranscript(row);
 }
 
 export function deleteTranscript(roomCode, id) {

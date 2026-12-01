@@ -34,6 +34,7 @@ import {
   getLatestSummary,
   getRecordingById,
   getRoomByCode,
+  getTranscriptById,
   listAnnotations,
   listDocuments,
   listMessages,
@@ -45,7 +46,9 @@ import {
   saveSummary,
   updateAnnotationData,
   updateRoomActiveDocument,
+  updateRoomAnnotationsLocked,
   updateRoomHostSyncOnly,
+  updateRoomLocked,
   updateRoomNotes,
   updateRoomPage,
   updateRoomRotation,
@@ -205,6 +208,34 @@ function requireRoomAuth(req, res, next) {
   return next();
 }
 
+function verifyHostKey(provided, stored) {
+  if (!provided || !stored) return false;
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(String(stored));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function buildIceServers() {
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ];
+  const turnUrls = String(process.env.TURN_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (turnUrls.length > 0) {
+    const turnEntry = { urls: turnUrls };
+    if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+    servers.push(turnEntry);
+  }
+  return servers;
+}
+
 function sanitizeRoom(room) {
   let rotations = {};
   try {
@@ -220,6 +251,8 @@ function sanitizeRoom(room) {
     activeDocumentId: room.active_document_id,
     currentPage: room.current_page,
     hostSyncOnly: Boolean(room.host_sync_only),
+    isLocked: Boolean(room.is_locked),
+    annotationsLocked: Boolean(room.annotations_locked),
     isListed: room.is_listed !== 0,
     rotations,
     notes: room.notes,
@@ -240,6 +273,7 @@ function getServerEnvKeys() {
     claude: Boolean(process.env.ANTHROPIC_API_KEY),
     groq: Boolean(process.env.GROQ_API_KEY),
     custom: Boolean(process.env.CUSTOM_AI_BASE_URL),
+    turn: Boolean(process.env.TURN_URLS),
   };
 }
 
@@ -250,12 +284,20 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/rtc-config', requireRoomAuth, (_req, res) => {
+  res.json({
+    iceServers: buildIceServers(),
+    hasTurn: Boolean(process.env.TURN_URLS),
+  });
+});
+
 app.get('/api/rooms/recent', (_req, res) => {
   const recent = listRecentRooms(12).map((r) => ({
     code: r.code,
     title: r.title,
     hostDepartment: r.host_department,
     hostName: r.host_name,
+    isLocked: Boolean(r.is_locked),
     createdAt: r.created_at,
     onlineCount: getRoomParticipants(r.code).length,
     docCount: Number(r.doc_count || 0),
@@ -298,12 +340,14 @@ app.post('/api/rooms', (req, res) => {
     '- （與會成員可於此區即時共同編輯）',
   ].join('\n');
 
+  const hostKey = crypto.randomBytes(16).toString('hex');
   const room = createRoom({
     code,
     title,
     passwordHash: hashPassword(password),
     hostDepartment: department,
     hostName: name,
+    hostKey,
     defaultNotes,
     isListed,
   });
@@ -323,6 +367,7 @@ app.post('/api/rooms', (req, res) => {
 
   return res.status(201).json({
     token,
+    hostKey,
     room: sanitizeRoom(room),
     me: { participantId, department, name, role: 'host', color },
   });
@@ -348,6 +393,7 @@ app.post('/api/rooms/:code/join', (req, res) => {
   const password = String(req.body.password || '').trim();
   const department = String(req.body.department || '').trim();
   const name = String(req.body.name || '').trim();
+  const providedHostKey = String(req.body.hostKey || '').trim();
 
   if (!code) {
     return res.status(400).json({ error: '請輸入會議室代碼。' });
@@ -370,7 +416,22 @@ app.post('/api/rooms/:code/join', (req, res) => {
     return res.status(401).json({ error: '房間密碼不正確，請重新輸入。' });
   }
 
-  const isHost = room.host_department === department && room.host_name === name;
+  // Verify host strictly by cryptographic hostKey (prevents host impersonation)
+  const hasHostKey = Boolean(room.host_key);
+  const isHost = hasHostKey
+    ? verifyHostKey(providedHostKey, room.host_key)
+    : room.host_department === department && room.host_name === name;
+
+  if (!isHost && hasHostKey && room.host_department === department && room.host_name === name) {
+    return res.status(403).json({
+      error: '此單位與名稱與主持人相同，為防冒充請使用其他名稱（主持人請以原建房裝置重新進入）。',
+    });
+  }
+  if (!isHost && room.is_locked) {
+    return res.status(403).json({
+      error: '主持人已鎖定此會議室，目前不開放新成員加入。',
+    });
+  }
   if (!isHost && isIdentityKicked(code, department, name)) {
     return res.status(403).json({
       error: '您已被主持人移出此會議室，目前無法重新加入。如需重進請聯絡主持人解除封鎖。',
@@ -796,6 +857,8 @@ io.on('connection', (socket) => {
     color,
     micOn: false,
     camOn: false,
+    screenOn: false,
+    handRaised: false,
     isRecording: false,
     isSpeaking: false,
     joinedAt: new Date().toISOString(),
@@ -806,15 +869,26 @@ io.on('connection', (socket) => {
   // Notify others for WebRTC peer discovery
   socket.to(roomCode).emit('peer:joined', participantState);
 
-  // Media status updates (mic, cam, recording, speaking)
+  // Media status updates (mic, cam, screen share, raise hand, recording, speaking)
   socket.on('media:state', (patch = {}) => {
     const current = roomMap.get(socket.id);
     if (!current) return;
+    const prevHand = Boolean(current.handRaised);
     if (typeof patch.micOn === 'boolean') current.micOn = patch.micOn;
     if (typeof patch.camOn === 'boolean') current.camOn = patch.camOn;
+    if (typeof patch.screenOn === 'boolean') current.screenOn = patch.screenOn;
+    if (typeof patch.handRaised === 'boolean') current.handRaised = patch.handRaised;
     if (typeof patch.isRecording === 'boolean') current.isRecording = patch.isRecording;
     if (typeof patch.isSpeaking === 'boolean') current.isSpeaking = patch.isSpeaking;
     broadcastParticipants(roomCode);
+    if (!prevHand && current.handRaised) {
+      io.to(roomCode).emit('participant:hand', {
+        socketId: socket.id,
+        department,
+        name,
+        handRaised: true,
+      });
+    }
   });
 
   // WebRTC signaling relay
@@ -891,9 +965,71 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Host-only room lock & whiteboard lock controls
+  socket.on('room:lock', ({ isLocked }) => {
+    if (role !== 'host') return;
+    const enabled = updateRoomLocked(roomCode, Boolean(isLocked));
+    io.to(roomCode).emit('room:lock-updated', {
+      isLocked: enabled,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  socket.on('room:annotations-lock', ({ annotationsLocked }) => {
+    if (role !== 'host') return;
+    const enabled = updateRoomAnnotationsLocked(roomCode, Boolean(annotationsLocked));
+    io.to(roomCode).emit('room:annotations-lock-updated', {
+      annotationsLocked: enabled,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  // Host-only force mute (single participant or mute all)
+  socket.on('participant:mute', ({ socketId: targetSocketId, all = false }) => {
+    if (role !== 'host') return;
+    const byLabel = `[${department}] ${name}`;
+    if (all) {
+      let mutedCount = 0;
+      for (const [sid, p] of roomMap.entries()) {
+        if (sid === socket.id || p.role === 'host') continue;
+        if (p.micOn) {
+          p.micOn = false;
+          mutedCount += 1;
+        }
+        io.to(sid).emit('media:force-mute', { by: byLabel });
+      }
+      broadcastParticipants(roomCode);
+      io.to(roomCode).emit('participant:muted', {
+        all: true,
+        mutedCount,
+        by: byLabel,
+      });
+      return;
+    }
+    if (!targetSocketId) return;
+    const target = roomMap.get(targetSocketId);
+    if (!target || target.socketId === socket.id || target.role === 'host') return;
+    target.micOn = false;
+    broadcastParticipants(roomCode);
+    io.to(targetSocketId).emit('media:force-mute', { by: byLabel });
+    io.to(roomCode).emit('participant:muted', {
+      all: false,
+      department: target.department,
+      name: target.name,
+      by: byLabel,
+    });
+  });
+
+  const canAnnotateNow = () => {
+    if (role === 'host') return true;
+    const currentRoom = getRoomByCode(roomCode);
+    return !currentRoom?.annotations_locked;
+  };
+
   // Annotations
   socket.on('annotation:add', ({ documentId, page, type, data }) => {
     if (!documentId || !type || !data) return;
+    if (!canAnnotateNow()) return;
     const saved = addAnnotation({
       id: crypto.randomUUID(),
       roomCode,
@@ -909,6 +1045,7 @@ io.on('connection', (socket) => {
 
   socket.on('annotation:move', ({ annotationId, x, y }) => {
     if (!annotationId) return;
+    if (!canAnnotateNow()) return;
     const clampedX = Math.min(1, Math.max(0, Number(x)));
     const clampedY = Math.min(1, Math.max(0, Number(y)));
     if (Number.isNaN(clampedX) || Number.isNaN(clampedY)) return;
@@ -923,12 +1060,14 @@ io.on('connection', (socket) => {
 
   socket.on('annotation:delete', ({ annotationId }) => {
     if (!annotationId) return;
+    if (!canAnnotateNow()) return;
     deleteAnnotation(roomCode, annotationId);
     io.to(roomCode).emit('annotation:deleted', { annotationId });
   });
 
   socket.on('annotation:replace', ({ removeIds = [], addItems = [] }) => {
     if (!Array.isArray(removeIds) || removeIds.length === 0) return;
+    if (!canAnnotateNow()) return;
     for (const id of removeIds) {
       if (id) deleteAnnotation(roomCode, id);
     }
@@ -952,6 +1091,8 @@ io.on('connection', (socket) => {
 
   socket.on('annotation:clear', ({ documentId, page }) => {
     if (!documentId) return;
+    // Only host can nuke all annotations on a page
+    if (role !== 'host') return;
     const pageNum = Number(page || 1);
     clearPageAnnotations(roomCode, documentId, pageNum);
     io.to(roomCode).emit('annotation:cleared', {
@@ -978,6 +1119,7 @@ io.on('connection', (socket) => {
 
   // Real-time laser pointer trail sync (ephemeral, fades out automatically)
   socket.on('laser:move', ({ documentId, page, x, y, active }) => {
+    if (!canAnnotateNow()) return;
     socket.to(roomCode).emit('laser:moved', {
       socketId: socket.id,
       department,
@@ -997,6 +1139,7 @@ io.on('connection', (socket) => {
     'sheet:highlight',
     ({ documentId, sheetIndex, mode = 'cell', startRow, startCol, endRow, endCol, label }) => {
       if (!documentId) return;
+      if (!canAnnotateNow()) return;
       io.to(roomCode).emit('sheet:highlighted', {
         socketId: socket.id,
         documentId,
@@ -1057,6 +1200,11 @@ io.on('connection', (socket) => {
 
   socket.on('transcript:delete', ({ id }) => {
     if (!id) return;
+    const existing = getTranscriptById(roomCode, id);
+    if (!existing) return;
+    const isAuthor =
+      existing.speakerDepartment === department && existing.speakerName === name;
+    if (role !== 'host' && !isAuthor) return;
     deleteTranscript(roomCode, id);
     io.to(roomCode).emit('transcript:deleted', { id });
   });

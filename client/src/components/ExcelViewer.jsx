@@ -87,6 +87,8 @@ export default function ExcelViewer({
   token,
   socket,
   annotations = [],
+  canAnnotate = true,
+  isHost = false,
   activeSheetIndex, // 1-based
   onSheetChange,
   onSheetCount,
@@ -229,7 +231,7 @@ export default function ExcelViewer({
   };
 
   const emitHighlight = (sel) => {
-    if (!sel) return;
+    if (!sel || !canAnnotate) return;
     const normalizedMode =
       sel.mode === 'range' &&
       sel.startRow === (sel.endRow ?? sel.startRow) &&
@@ -274,7 +276,7 @@ export default function ExcelViewer({
   }, []);
 
   const handleRowHeaderMouseDown = (r, e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !canAnnotate) return;
     didMouseDownRef.current = true;
     isMouseDraggingRef.current = true;
     const next = { mode: 'row', startRow: r, endRow: r, startCol: 0, endCol: 0 };
@@ -290,6 +292,7 @@ export default function ExcelViewer({
   };
 
   const handleRowHeaderTap = (r) => {
+    if (!canAnnotate) return;
     if (didMouseDownRef.current) {
       didMouseDownRef.current = false;
       return;
@@ -298,7 +301,7 @@ export default function ExcelViewer({
   };
 
   const handleColHeaderMouseDown = (c, e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !canAnnotate) return;
     didMouseDownRef.current = true;
     isMouseDraggingRef.current = true;
     const next = { mode: 'col', startRow: 0, endRow: 0, startCol: c, endCol: c };
@@ -314,6 +317,7 @@ export default function ExcelViewer({
   };
 
   const handleColHeaderTap = (c) => {
+    if (!canAnnotate) return;
     if (didMouseDownRef.current) {
       didMouseDownRef.current = false;
       return;
@@ -322,7 +326,7 @@ export default function ExcelViewer({
   };
 
   const handleCellMouseDown = (r, c, e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !canAnnotate) return;
     didMouseDownRef.current = true;
     isMouseDraggingRef.current = true;
     const next = { mode: 'range', startRow: r, startCol: c, endRow: r, endCol: c };
@@ -338,6 +342,7 @@ export default function ExcelViewer({
   };
 
   const handleCellTap = (r, c) => {
+    if (!canAnnotate) return;
     // Handles pure touch taps on tablets cleanly without overwriting desktop drag ranges
     if (didMouseDownRef.current) {
       didMouseDownRef.current = false;
@@ -347,6 +352,7 @@ export default function ExcelViewer({
   };
 
   const handleClearFocus = () => {
+    if (!canAnnotate) return;
     setHighlight(null);
     socket?.emit('sheet:highlight', {
       documentId: doc.id,
@@ -356,7 +362,7 @@ export default function ExcelViewer({
   };
 
   const handleApplyPersistentMark = (markColor) => {
-    if (!activeHighlight || activeHighlight.mode === 'clear') return;
+    if (!canAnnotate || !activeHighlight || activeHighlight.mode === 'clear') return;
     socket?.emit('annotation:add', {
       documentId: doc.id,
       page: safeSheetIdx,
@@ -373,12 +379,25 @@ export default function ExcelViewer({
   };
 
   const handleClearSheetMarks = () => {
-    if (!sheetMarks.length) return;
+    if (!isHost || !sheetMarks.length) return;
     if (!window.confirm('確定要清除目前這個工作表的所有永久反白標記嗎？')) return;
     socket?.emit('annotation:clear', {
       documentId: doc.id,
       page: safeSheetIdx,
     });
+  };
+
+  const getPersistentMarkColorHex = (r, c) => {
+    for (let i = sheetMarks.length - 1; i >= 0; i -= 1) {
+      const m = sheetMarks[i].data;
+      if (selectionCovers(m, r, c)) {
+        if (m.color === 'none') return '';
+        if (m.color === 'green') return '#bbf7d0';
+        if (m.color === 'red') return '#fecaca';
+        return '#fef08a';
+      }
+    }
+    return '';
   };
 
   const getPersistentMarkClass = (r, c) => {
@@ -391,6 +410,48 @@ export default function ExcelViewer({
       }
     }
     return '';
+  };
+
+  const handleExportHighlightedTable = () => {
+    if (!grid) return;
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const bodyRows = grid.rows
+      .map((row, r) => {
+        const tds = row
+          .map((cell, c) => {
+            const key = `${r}:${c}`;
+            if (grid.skip.has(key)) return '';
+            const merge = grid.merges.get(key);
+            const bg = getPersistentMarkColorHex(r, c);
+            const attrs = [
+              merge?.rowSpan > 1 ? `rowspan="${merge.rowSpan}"` : '',
+              merge?.colSpan > 1 ? `colspan="${merge.colSpan}"` : '',
+              bg ? `style="background:${bg};"` : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return `<td ${attrs}>${esc(cell.text)}</td>`;
+          })
+          .join('');
+        return `<tr><th style="background:#f3f1ec;">${r + 1}</th>${tds}</tr>`;
+      })
+      .join('\n');
+    const headerCells = Array.from({ length: grid.colCount })
+      .map((_, c) => `<th style="background:#f3f1ec;">${colIndexToLetter(c)}</th>`)
+      .join('');
+    const html = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>${esc(doc.original_name)} - ${esc(activeSheetName)}</title><style>body{font-family:"Noto Sans TC",sans-serif;padding:16px;}table{border-collapse:collapse;font-size:13px;}th,td{border:1px solid #cbd5e1;padding:6px 10px;white-space:nowrap;}</style></head><body><h3>${esc(doc.original_name)} — ${esc(activeSheetName)}（含會議反白標記）</h3><table><thead><tr><th style="background:#e9e6df;">#</th>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table></body></html>`;
+    const blob = new Blob([`\uFEFF${html}`], { type: 'application/vnd.ms-excel;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const baseName = (doc.original_name || 'sheet').replace(/\.[^.]+$/, '');
+    a.href = url;
+    a.download = `${baseName}-${activeSheetName}-反白紀錄.xls`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   if (loading) {
@@ -431,77 +492,87 @@ export default function ExcelViewer({
         </div>
 
         <div className="excel-tools">
+          {!canAnnotate && (
+            <span className="badge badge-amber" style={{ fontSize: 11.5 }}>
+              主持人已鎖定標註
+            </span>
+          )}
+
           {activeHighlight && focusLabel && (
             <span className="excel-focus-banner">
               <span>
                 {activeHighlight.by ? `${activeHighlight.by} 正在講：` : '已選取：'}
                 {focusLabel}
               </span>
-              <button
-                type="button"
-                onClick={handleClearFocus}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  padding: 0,
-                  display: 'inline-flex',
-                  color: 'inherit',
-                }}
-                title="取消目前反白聚焦"
-              >
-                <X size={13} />
-              </button>
+              {canAnnotate && (
+                <button
+                  type="button"
+                  onClick={handleClearFocus}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    display: 'inline-flex',
+                    color: 'inherit',
+                  }}
+                  title="取消目前反白聚焦"
+                >
+                  <X size={13} />
+                </button>
+              )}
             </span>
           )}
 
           {/* Persistent highlight mark buttons */}
-          <div className="toolbar-group" style={{ gap: 4 }} title="將目前選取的列／格永久加上底色反白標記">
-            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-              <Highlighter size={12} /> 永久反白：
-            </span>
-            {[
-              { id: 'yellow', label: '黃', bg: '#fde047' },
-              { id: 'green', label: '綠', bg: '#86efac' },
-              { id: 'red', label: '紅', bg: '#fca5a5' },
-              { id: 'none', label: '無色', bg: '#ffffff' },
-            ].map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                className="btn btn-sm"
-                disabled={!activeHighlight}
-                onClick={() => handleApplyPersistentMark(m.id)}
-                style={{
-                  height: 26,
-                  padding: '0 8px',
-                  fontSize: 11.5,
-                  background: m.bg,
-                  borderColor: 'rgba(0,0,0,0.16)',
-                  color: '#1f2937',
-                }}
-                title={
-                  m.id === 'none'
-                    ? '移除目前選取列／格的永久反白底色'
-                    : `將目前選取的列／格標記為${m.label}色`
-                }
-              >
-                {m.label}
-              </button>
-            ))}
-            {sheetMarks.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-icon"
-                style={{ width: 26, height: 26 }}
-                onClick={handleClearSheetMarks}
-                title="清除本工作表所有永久反白標記"
-              >
-                <Trash2 size={12} />
-              </button>
-            )}
-          </div>
+          {canAnnotate && (
+            <div className="toolbar-group" style={{ gap: 4 }} title="將目前選取的列／格永久加上底色反白標記">
+              <span style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <Highlighter size={12} /> 永久反白：
+              </span>
+              {[
+                { id: 'yellow', label: '黃', bg: '#fde047' },
+                { id: 'green', label: '綠', bg: '#86efac' },
+                { id: 'red', label: '紅', bg: '#fca5a5' },
+                { id: 'none', label: '無色', bg: '#ffffff' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!activeHighlight}
+                  onClick={() => handleApplyPersistentMark(m.id)}
+                  style={{
+                    height: 26,
+                    padding: '0 8px',
+                    fontSize: 11.5,
+                    background: m.bg,
+                    borderColor: 'rgba(0,0,0,0.16)',
+                    color: '#1f2937',
+                  }}
+                  title={
+                    m.id === 'none'
+                      ? '移除目前選取列／格的永久反白底色'
+                      : `將目前選取的列／格標記為${m.label}色`
+                  }
+                >
+                  {m.label}
+                </button>
+              ))}
+              {isHost && sheetMarks.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  style={{ width: 26, height: 26 }}
+                  onClick={handleClearSheetMarks}
+                  title="（僅主持人）清除本工作表所有永久反白標記"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
+            </div>
+          )}
 
-          <div style={{ position: 'relative', width: 170 }}>
+          <div style={{ position: 'relative', width: 160 }}>
             <Search
               size={13}
               style={{
@@ -523,6 +594,17 @@ export default function ExcelViewer({
 
           {normalizedQuery && (
             <span className="badge badge-amber">{matchCount} 筆符合</span>
+          )}
+
+          {sheetMarks.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-soft"
+              onClick={handleExportHighlightedTable}
+              title="下載保留所有黃／綠／紅永久反白底色的 Excel 檔案"
+            >
+              <Download size={13} /> 匯出反白表
+            </button>
           )}
 
           <a

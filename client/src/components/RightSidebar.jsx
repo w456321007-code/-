@@ -4,6 +4,7 @@ import {
   ClipboardList,
   Download,
   FileAudio,
+  Hand,
   MessageSquare,
   Mic,
   MicOff,
@@ -17,6 +18,7 @@ import {
   UserX,
   Video,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   PROVIDER_LABELS,
@@ -52,8 +54,12 @@ export default function RightSidebar({
   participants,
   participantsHistory,
   kickedList = [],
+  onMuteParticipant,
+  onMuteAll,
   onKickParticipant,
   onUnbanParticipant,
+  mobileOpen = false,
+  onCloseMobile,
   transcripts,
   recordings,
   messages,
@@ -177,8 +183,28 @@ export default function RightSidebar({
     return Math.max(1, ...stats.map((s) => s.count || 0));
   }, [summary]);
 
+  const raisedHandsCount = useMemo(
+    () => participants.filter((p) => p.handRaised).length,
+    [participants],
+  );
+
+  const sortedParticipants = useMemo(() => {
+    return [...participants].sort((a, b) => {
+      if (Boolean(b.handRaised) !== Boolean(a.handRaised)) {
+        return b.handRaised ? 1 : -1;
+      }
+      if (a.role !== b.role) {
+        return a.role === 'host' ? -1 : 1;
+      }
+      return 0;
+    });
+  }, [participants]);
+
   return (
-    <aside className="right-sidebar" aria-label="會議協作側欄">
+    <aside
+      className={`right-sidebar ${mobileOpen ? 'mobile-open' : ''}`}
+      aria-label="會議協作側欄"
+    >
       <div className="sidebar-tabs" role="tablist">
         <button
           id="sidebar-tab-transcript"
@@ -213,8 +239,22 @@ export default function RightSidebar({
           onClick={() => setTab('people')}
         >
           與會者
-          <span className="tab-count">{participants.length}</span>
+          <span className="tab-count">
+            {participants.length}
+            {raisedHandsCount > 0 ? ` · ✋${raisedHandsCount}` : ''}
+          </span>
         </button>
+        {onCloseMobile && (
+          <button
+            type="button"
+            className="sidebar-mobile-close"
+            onClick={onCloseMobile}
+            aria-label="關閉側欄"
+            title="關閉側欄"
+          >
+            <X size={16} />
+          </button>
+        )}
       </div>
 
       {/* TAB 1: LIVE TRANSCRIPT & RECORDINGS */}
@@ -330,15 +370,19 @@ export default function RightSidebar({
                     >
                       待辦
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon"
-                      style={{ marginLeft: 'auto', width: 24, height: 24 }}
-                      onClick={() => socket?.emit('transcript:delete', { id: item.id })}
-                      title="刪除此筆逐字稿"
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    {(me.role === 'host' ||
+                      (item.speakerDepartment === me.department &&
+                        item.speakerName === me.name)) && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        style={{ marginLeft: 'auto', width: 24, height: 24 }}
+                        onClick={() => socket?.emit('transcript:delete', { id: item.id })}
+                        title="刪除此筆逐字稿"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
                   </div>
                 </article>
               ))
@@ -625,12 +669,32 @@ export default function RightSidebar({
       {tab === 'people' && (
         <div className="sidebar-panel">
           <div className="sidebar-scroll">
-            <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }}>
-              目前在線成員（{participants.length}）
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)' }}>
+                目前在線成員（{participants.length}）
+              </div>
+              {me.role === 'host' && participants.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 26, padding: '0 8px', fontSize: 11.5 }}
+                  onClick={() => onMuteAll?.()}
+                  title="一鍵將所有非主持人成員的麥克風靜音"
+                >
+                  <MicOff size={12} /> 全員靜音
+                </button>
+              )}
             </div>
-            {participants.map((p) => {
+            {sortedParticipants.map((p) => {
               const isMe = p.socketId === socket?.id;
-              const canKick = me.role === 'host' && !isMe && p.role !== 'host';
+              const canModerate = me.role === 'host' && !isMe && p.role !== 'host';
               return (
                 <div key={p.socketId} className="participant-row">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -641,23 +705,28 @@ export default function RightSidebar({
                       {(p.name || '?').slice(0, 1)}
                     </div>
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                        {p.name}
+                      <div style={{ fontSize: 13.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                        <span>{p.name}</span>
                         {isMe && (
-                          <span style={{ marginLeft: 4, fontSize: 11, color: 'var(--ink-muted)' }}>
+                          <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
                             (我)
                           </span>
                         )}
                         {p.role === 'host' && (
-                          <span className="badge badge-accent" style={{ marginLeft: 6, fontSize: 10.5 }}>
+                          <span className="badge badge-accent" style={{ fontSize: 10.5 }}>
                             主持人
+                          </span>
+                        )}
+                        {p.handRaised && (
+                          <span className="badge badge-amber" style={{ fontSize: 10.5 }}>
+                            <Hand size={10} /> 舉手
                           </span>
                         )}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{p.department}</div>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
                     {p.isRecording && <span className="badge badge-danger">錄音中</span>}
                     {p.micOn ? (
                       <Mic size={15} color="var(--accent)" />
@@ -665,7 +734,18 @@ export default function RightSidebar({
                       <MicOff size={15} color="var(--ink-muted)" />
                     )}
                     {p.camOn && <Video size={15} color="var(--accent)" />}
-                    {canKick && (
+                    {canModerate && p.micOn && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ height: 26, padding: '0 7px', fontSize: 11.5 }}
+                        onClick={() => onMuteParticipant?.(p)}
+                        title={`將 [${p.department}] ${p.name} 靜音`}
+                      >
+                        <MicOff size={12} />
+                      </button>
+                    )}
+                    {canModerate && (
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
