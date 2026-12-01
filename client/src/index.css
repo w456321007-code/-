@@ -838,6 +838,7 @@ button {
 
 .doc-canvas-frame {
   position: relative;
+  width: max-content;
   margin: 0 auto;
   flex-shrink: 0;
   background: #ffffff;
@@ -864,11 +865,14 @@ button {
   background: rgba(196, 55, 52, 0.12);
   transform: translate(-50%, -50%);
 }
-.doc-canvas-frame img,
+.doc-canvas-frame img {
+  display: block;
+  max-width: none;
+  height: auto;
+}
 .doc-canvas-frame canvas.pdf-render-canvas {
   display: block;
-  max-width: 100%;
-  height: auto;
+  max-width: none;
 }
 .annotation-svg {
   position: absolute;
