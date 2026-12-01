@@ -178,13 +178,20 @@ function sanitizeRoom(room) {
 // REST API
 // ============================================================
 
+function getServerEnvKeys() {
+  return {
+    gemini: Boolean(process.env.GEMINI_API_KEY),
+    openai: Boolean(process.env.OPENAI_API_KEY),
+    claude: Boolean(process.env.ANTHROPIC_API_KEY),
+    groq: Boolean(process.env.GROQ_API_KEY),
+    custom: Boolean(process.env.CUSTOM_AI_BASE_URL),
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    serverEnvKeys: {
-      gemini: Boolean(process.env.GEMINI_API_KEY),
-      openai: Boolean(process.env.OPENAI_API_KEY),
-    },
+    serverEnvKeys: getServerEnvKeys(),
   });
 });
 
@@ -334,10 +341,7 @@ app.get('/api/rooms/:code/state', requireRoomAuth, (req, res) => {
     summary: getLatestSummary(code),
     participants: getRoomParticipants(code),
     participantsHistory: listParticipantsHistory(code),
-    serverEnvKeys: {
-      gemini: Boolean(process.env.GEMINI_API_KEY),
-      openai: Boolean(process.env.OPENAI_API_KEY),
-    },
+    serverEnvKeys: getServerEnvKeys(),
   });
 });
 
@@ -491,13 +495,15 @@ app.post('/api/rooms/:code/recordings/:recordingId/transcribe', requireRoomAuth,
     return res.status(404).json({ error: '找不到該錄音檔。' });
   }
   try {
-    const { provider, apiKey } = req.body || {};
+    const { provider, model, apiKey, baseUrl } = req.body || {};
     const segments = await transcribeRecordingFile({
       filePath: rec.file_path,
       mimeType: rec.mime_type,
       originalName: rec.original_name,
       provider,
+      model,
       apiKey,
+      baseUrl,
     });
 
     const baseTime = new Date(rec.created_at).getTime() || Date.now();
@@ -530,7 +536,7 @@ app.post('/api/rooms/:code/summarize', requireRoomAuth, async (req, res) => {
     return res.status(404).json({ error: '會議室不存在。' });
   }
   try {
-    const { provider = 'builtin', apiKey } = req.body || {};
+    const { provider = 'builtin', model, apiKey, baseUrl } = req.body || {};
     const transcripts = listTranscripts(code);
     const participants = listParticipantsHistory(code);
     const organized = await organizeMeeting({
@@ -539,12 +545,14 @@ app.post('/api/rooms/:code/summarize', requireRoomAuth, async (req, res) => {
       notes: room.notes,
       participants,
       provider,
+      model,
       apiKey,
+      baseUrl,
     });
     const saved = saveSummary({
       id: crypto.randomUUID(),
       roomCode: code,
-      provider,
+      provider: model ? `${provider}:${model}` : provider,
       content: organized,
       createdBy: `[${req.session.department}] ${req.session.name}`,
     });

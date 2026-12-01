@@ -17,6 +17,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import {
+  PROVIDER_LABELS,
   exportMarkdownUrl,
   recordingFileUrl,
   summarizeMeeting,
@@ -82,19 +83,17 @@ export default function RightSidebar({
     });
   }, [transcripts, searchQuery, tagFilter]);
 
-  const activeApiKey =
-    aiConfig.provider === 'gemini'
-      ? aiConfig.geminiKey
-      : aiConfig.provider === 'openai'
-        ? aiConfig.openaiKey
-        : '';
+  const summaryProvider = aiConfig.summaryProvider || 'builtin';
+  const summaryModel = aiConfig.summaryModel || '';
+  const transcribeProvider = aiConfig.transcribeProvider || 'gemini';
+  const transcribeModel = aiConfig.transcribeModel || '';
 
   const providerName =
-    aiConfig.provider === 'gemini'
-      ? 'Gemini AI'
-      : aiConfig.provider === 'openai'
-        ? 'OpenAI'
-        : '內建智慧整理';
+    summaryProvider === 'builtin'
+      ? '內建智慧整理'
+      : summaryModel
+        ? `${PROVIDER_LABELS[summaryProvider] || summaryProvider} · ${summaryModel}`
+        : PROVIDER_LABELS[summaryProvider] || summaryProvider;
 
   const handleManualTranscript = (e) => {
     e.preventDefault();
@@ -118,8 +117,10 @@ export default function RightSidebar({
     setSummarizing(true);
     try {
       await summarizeMeeting(room.code, token, {
-        provider: aiConfig.provider || 'builtin',
-        apiKey: activeApiKey,
+        provider: summaryProvider,
+        model: summaryModel,
+        apiKey: aiConfig.keys?.[summaryProvider] || '',
+        baseUrl: summaryProvider === 'custom' ? aiConfig.customBaseUrl : '',
       });
       setTab('summary');
       onToast?.('已完成逐字稿重點整理並同步至全房！', 'success');
@@ -131,20 +132,20 @@ export default function RightSidebar({
   };
 
   const handleTranscribeRecording = async (recId) => {
-    if (aiConfig.provider === 'builtin') {
-      onToast?.('錄音檔雲端轉錄請先於「AI 設定」選擇 Gemini 或 OpenAI 並填入 API Key。', 'error');
-      onOpenAiSettings();
-      return;
-    }
     setTranscribingId(recId);
     try {
       const res = await transcribeRecording(room.code, token, recId, {
-        provider: aiConfig.provider,
-        apiKey: activeApiKey,
+        provider: transcribeProvider,
+        model: transcribeModel,
+        apiKey: aiConfig.keys?.[transcribeProvider] || '',
+        baseUrl: transcribeProvider === 'custom' ? aiConfig.customBaseUrl : '',
       });
       onToast?.(`錄音轉錄完成，共新增 ${res.count} 筆逐字稿。`, 'success');
     } catch (err) {
       onToast?.(err.message || '錄音轉錄失敗', 'error');
+      if (String(err.message || '').includes('API Key')) {
+        onOpenAiSettings();
+      }
     } finally {
       setTranscribingId('');
     }

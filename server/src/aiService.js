@@ -21,12 +21,25 @@ function buildTranscriptPlainText(transcripts) {
     .join('\n');
 }
 
+function computeDepartmentStats(transcripts) {
+  const deptCount = new Map();
+  for (const t of transcripts) {
+    const d = t.speakerDepartment || '未填寫單位';
+    deptCount.set(d, (deptCount.get(d) || 0) + 1);
+  }
+  return Array.from(deptCount.entries()).map(([department, count]) => ({
+    department,
+    count,
+  }));
+}
+
 function renderSummaryMarkdown(room, result, participants) {
   const lines = [
     `# ${room.title} — 會議重點整理`,
     '',
     `- **會議代碼**：\`${room.code}\``,
     `- **主持人**：[${room.host_department}] ${room.host_name}`,
+    `- **整理引擎**：${result.engineLabel || '內建整理'}`,
     `- **整理時間**：${new Date().toLocaleString('zh-TW', { hour12: false })}`,
     `- **與會單位與成員**：${
       participants.length > 0
@@ -60,12 +73,66 @@ function renderSummaryMarkdown(room, result, participants) {
   return lines.join('\n');
 }
 
+function extractJsonBlock(rawText) {
+  const trimmed = (rawText || '').trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    // Try extracting the outermost JSON object or array
+    const objStart = candidate.indexOf('{');
+    const objEnd = candidate.lastIndexOf('}');
+    if (objStart !== -1 && objEnd > objStart) {
+      return JSON.parse(candidate.slice(objStart, objEnd + 1));
+    }
+    const arrStart = candidate.indexOf('[');
+    const arrEnd = candidate.lastIndexOf(']');
+    if (arrStart !== -1 && arrEnd > arrStart) {
+      return JSON.parse(candidate.slice(arrStart, arrEnd + 1));
+    }
+    throw new Error('模型回傳格式非有效 JSON，請改換其他模型或重試。');
+  }
+}
+
+function buildMeetingPrompt({ room, transcripts, notes, participants }) {
+  const transcriptText = buildTranscriptPlainText(transcripts) || '（目前無逐字稿）';
+  return `你是專業的繁體中文會議秘書。請根據以下會議資訊、共筆筆記與逐字稿，整理成精煉且結構化的會議紀錄。
+必須只回傳純 JSON 物件（不要加上多餘解釋文字），欄位格式如下：
+{
+  "summary": "2-4 句完整的會議總結",
+  "keyPoints": ["重點1（附發言單位或脈絡）", "重點2"],
+  "decisions": ["決議1", "決議2"],
+  "actionItems": [{"task": "具體待辦內容", "owner": "[單位] 負責人", "due": "期限或待確認"}]
+}
+
+會議名稱：${room.title}
+與會成員：${participants.map((p) => `[${p.department}] ${p.name}`).join('、')}
+
+【共筆筆記】
+${notes || '（無）'}
+
+【會議逐字稿】
+${transcriptText}`;
+}
+
+function finalizeResult({ room, transcripts, participants, parsed, engineLabel }) {
+  const result = {
+    engineLabel,
+    summary: parsed.summary || '',
+    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
+    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+    actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
+    departmentStats: computeDepartmentStats(transcripts),
+  };
+  result.markdown = renderSummaryMarkdown(room, result, participants);
+  return result;
+}
+
 function organizeWithBuiltin({ room, transcripts, notes, participants }) {
   const decisionRegex = /(決議|決定|結論|確認採用|定案|同意|共識|拍板|approved|decided)/i;
   const actionRegex = /(負責|待辦|處理|準備|補上|提交|追蹤|下週|明天|週[一二三四五六日]|前完成|action|todo|follow up)/i;
 
-  const deptCount = new Map();
-  const speakerCount = new Map();
   const decisions = [];
   const actionItems = [];
   const keyPoints = [];
@@ -73,9 +140,6 @@ function organizeWithBuiltin({ room, transcripts, notes, participants }) {
   for (const item of transcripts) {
     const dept = item.speakerDepartment || '未填寫單位';
     const speaker = `[${dept}] ${item.speakerName}`;
-    deptCount.set(dept, (deptCount.get(dept) || 0) + 1);
-    speakerCount.set(speaker, (speakerCount.get(speaker) || 0) + 1);
-
     const trimmed = item.text.trim();
     if (!trimmed) continue;
 
@@ -95,7 +159,6 @@ function organizeWithBuiltin({ room, transcripts, notes, participants }) {
     }
   }
 
-  // Also inspect collaborative notes bullet lines
   if (notes && notes.trim()) {
     const noteLines = notes
       .split('\n')
@@ -109,11 +172,7 @@ function organizeWithBuiltin({ room, transcripts, notes, participants }) {
     }
   }
 
-  const departmentStats = Array.from(deptCount.entries()).map(([department, count]) => ({
-    department,
-    count,
-  }));
-
+  const departmentStats = computeDepartmentStats(transcripts);
   const uniqueDepts = departmentStats.map((d) => d.department);
   const summary =
     transcripts.length === 0
@@ -124,52 +183,31 @@ function organizeWithBuiltin({ room, transcripts, notes, participants }) {
           decisions.length
         } 項決議與 ${actionItems.length} 項待辦追蹤事項。`;
 
-  const result = {
+  return finalizeResult({
+    room,
+    transcripts,
+    participants,
     engineLabel: '內建智慧規則整理（免 API Key）',
-    summary,
-    keyPoints: keyPoints.slice(0, 10),
-    decisions: decisions.slice(0, 10),
-    actionItems: actionItems.slice(0, 10),
-    departmentStats,
-  };
-  result.markdown = renderSummaryMarkdown(room, result, participants);
-  return result;
+    parsed: {
+      summary,
+      keyPoints: keyPoints.slice(0, 10),
+      decisions: decisions.slice(0, 10),
+      actionItems: actionItems.slice(0, 10),
+    },
+  });
 }
 
-function extractJsonBlock(rawText) {
-  const trimmed = (rawText || '').trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  return JSON.parse(candidate);
-}
-
-async function organizeWithGemini({ room, transcripts, notes, participants, apiKey }) {
+async function organizeWithGemini({ room, transcripts, notes, participants, apiKey, model }) {
   const key = apiKey || process.env.GEMINI_API_KEY;
   if (!key) {
-    throw new Error('尚未設定 Gemini API Key，請於「AI 設定」填入或改用內建整理模式。');
+    throw new Error('尚未設定 Gemini API Key，請於「AI 設定」填入或於伺服器環境變數設定。');
   }
-  const transcriptText = buildTranscriptPlainText(transcripts) || '（目前無逐字稿）';
-  const prompt = `你是專業的繁體中文會議秘書。請根據以下會議資訊、共筆筆記與逐字稿，整理成精煉且結構化的會議紀錄。
-必須只回傳純 JSON 物件，欄位格式如下：
-{
-  "summary": "2-4 句完整的會議總結",
-  "keyPoints": ["重點1（附發言單位或脈絡）", "重點2"],
-  "decisions": ["決議1", "決議2"],
-  "actionItems": [{"task": "具體待辦內容", "owner": "[單位] 負責人", "due": "期限或待確認"}]
-}
+  const resolvedModel = (model || 'gemini-2.5-flash').trim();
+  const prompt = buildMeetingPrompt({ room, transcripts, notes, participants });
 
-會議名稱：${room.title}
-與會成員：${participants.map((p) => `[${p.department}] ${p.name}`).join('、')}
-
-【共筆筆記】
-${notes || '（無）'}
-
-【會議逐字稿】
-${transcriptText}`;
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-    key,
-  )}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    resolvedModel,
+  )}:generateContent?key=${encodeURIComponent(key)}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -183,150 +221,309 @@ ${transcriptText}`;
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Gemini API 呼叫失敗 (${res.status})：${errText.slice(0, 200)}`);
+    throw new Error(`Gemini (${resolvedModel}) 呼叫失敗 (${res.status})：${errText.slice(0, 200)}`);
   }
   const json = await res.json();
   const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const parsed = extractJsonBlock(text);
-
-  const deptCount = new Map();
-  for (const t of transcripts) {
-    const d = t.speakerDepartment || '未填寫單位';
-    deptCount.set(d, (deptCount.get(d) || 0) + 1);
-  }
-  const result = {
-    engineLabel: 'Gemini 2.5 Flash AI 整理',
-    summary: parsed.summary || '',
-    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
-    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-    actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
-    departmentStats: Array.from(deptCount.entries()).map(([department, count]) => ({
-      department,
-      count,
-    })),
-  };
-  result.markdown = renderSummaryMarkdown(room, result, participants);
-  return result;
+  return finalizeResult({
+    room,
+    transcripts,
+    participants,
+    parsed,
+    engineLabel: `Google Gemini · ${resolvedModel}`,
+  });
 }
 
-async function organizeWithOpenAI({ room, transcripts, notes, participants, apiKey }) {
-  const key = apiKey || process.env.OPENAI_API_KEY;
-  if (!key) {
-    throw new Error('尚未設定 OpenAI API Key，請於「AI 設定」填入或改用內建整理模式。');
+async function organizeWithOpenAICompatible({
+  room,
+  transcripts,
+  notes,
+  participants,
+  apiKey,
+  model,
+  baseUrl,
+  providerLabel,
+  requireKey = true,
+}) {
+  if (requireKey && !apiKey) {
+    throw new Error(`尚未設定 ${providerLabel} API Key，請於「AI 設定」填入或於伺服器環境變數設定。`);
   }
-  const transcriptText = buildTranscriptPlainText(transcripts) || '（目前無逐字稿）';
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const prompt = buildMeetingPrompt({ room, transcripts, notes, participants });
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const body = {
+    model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: 'system',
+        content:
+          '你是專業的繁體中文會議秘書。請只輸出純 JSON：{"summary": string, "keyPoints": string[], "decisions": string[], "actionItems": [{"task": string, "owner": string, "due": string}]}',
+      },
+      { role: 'user', content: prompt },
+    ],
+  };
+
+  // Standard OpenAI / Groq endpoints reliably support json_object response_format
+  if (providerLabel === 'OpenAI' || providerLabel === 'Groq') {
+    body.response_format = { type: 'json_object' };
+  }
+
+  const res = await fetch(`${cleanBase}/chat/completions`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${key}`,
-    },
-    body: JSON.stringify({
-      model: 'gpt-4o-mini',
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content:
-            '你是專業的繁體中文會議秘書。請輸出 JSON：{"summary": string, "keyPoints": string[], "decisions": string[], "actionItems": [{"task": string, "owner": string, "due": string}]}',
-        },
-        {
-          role: 'user',
-          content: `會議名稱：${room.title}\n與會成員：${participants
-            .map((p) => `[${p.department}] ${p.name}`)
-            .join('、')}\n\n【共筆筆記】\n${notes || '（無）'}\n\n【會議逐字稿】\n${transcriptText}`,
-        },
-      ],
-    }),
+    headers,
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`OpenAI API 呼叫失敗 (${res.status})：${errText.slice(0, 200)}`);
+    throw new Error(`${providerLabel} (${model}) 呼叫失敗 (${res.status})：${errText.slice(0, 200)}`);
   }
   const json = await res.json();
   const content = json?.choices?.[0]?.message?.content || '{}';
   const parsed = extractJsonBlock(content);
-
-  const deptCount = new Map();
-  for (const t of transcripts) {
-    const d = t.speakerDepartment || '未填寫單位';
-    deptCount.set(d, (deptCount.get(d) || 0) + 1);
-  }
-  const result = {
-    engineLabel: 'OpenAI GPT-4o-mini AI 整理',
-    summary: parsed.summary || '',
-    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
-    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-    actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
-    departmentStats: Array.from(deptCount.entries()).map(([department, count]) => ({
-      department,
-      count,
-    })),
-  };
-  result.markdown = renderSummaryMarkdown(room, result, participants);
-  return result;
+  return finalizeResult({
+    room,
+    transcripts,
+    participants,
+    parsed,
+    engineLabel: `${providerLabel} · ${model}`,
+  });
 }
 
-export async function organizeMeeting({ room, transcripts, notes, participants, provider = 'builtin', apiKey }) {
+async function organizeWithClaude({ room, transcripts, notes, participants, apiKey, model }) {
+  const key = apiKey || process.env.ANTHROPIC_API_KEY;
+  if (!key) {
+    throw new Error('尚未設定 Anthropic Claude API Key，請於「AI 設定」填入或於伺服器環境變數設定。');
+  }
+  const resolvedModel = (model || 'claude-sonnet-4-5').trim();
+  const prompt = buildMeetingPrompt({ room, transcripts, notes, participants });
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: resolvedModel,
+      max_tokens: 2048,
+      temperature: 0.2,
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Claude (${resolvedModel}) 呼叫失敗 (${res.status})：${errText.slice(0, 200)}`);
+  }
+  const json = await res.json();
+  const text = json?.content?.find((c) => c.type === 'text')?.text || '{}';
+  const parsed = extractJsonBlock(text);
+  return finalizeResult({
+    room,
+    transcripts,
+    participants,
+    parsed,
+    engineLabel: `Anthropic Claude · ${resolvedModel}`,
+  });
+}
+
+export async function organizeMeeting({
+  room,
+  transcripts,
+  notes,
+  participants,
+  provider = 'builtin',
+  model,
+  apiKey,
+  baseUrl,
+}) {
   if (provider === 'gemini') {
-    return organizeWithGemini({ room, transcripts, notes, participants, apiKey });
+    return organizeWithGemini({ room, transcripts, notes, participants, apiKey, model });
   }
   if (provider === 'openai') {
-    return organizeWithOpenAI({ room, transcripts, notes, participants, apiKey });
+    return organizeWithOpenAICompatible({
+      room,
+      transcripts,
+      notes,
+      participants,
+      apiKey: apiKey || process.env.OPENAI_API_KEY,
+      model: (model || 'gpt-4o-mini').trim(),
+      baseUrl: 'https://api.openai.com/v1',
+      providerLabel: 'OpenAI',
+    });
+  }
+  if (provider === 'claude') {
+    return organizeWithClaude({ room, transcripts, notes, participants, apiKey, model });
+  }
+  if (provider === 'groq') {
+    return organizeWithOpenAICompatible({
+      room,
+      transcripts,
+      notes,
+      participants,
+      apiKey: apiKey || process.env.GROQ_API_KEY,
+      model: (model || 'llama-3.3-70b-versatile').trim(),
+      baseUrl: 'https://api.groq.com/openai/v1',
+      providerLabel: 'Groq',
+    });
+  }
+  if (provider === 'custom') {
+    const resolvedBase = (baseUrl || process.env.CUSTOM_AI_BASE_URL || '').trim();
+    const resolvedModel = (model || process.env.CUSTOM_AI_MODEL || '').trim();
+    if (!resolvedBase) {
+      throw new Error('請在「AI 設定」中填入自訂端點 Base URL（例如 https://openrouter.ai/api/v1）。');
+    }
+    if (!resolvedModel) {
+      throw new Error('請在「AI 設定」中填入自訂模型名稱。');
+    }
+    return organizeWithOpenAICompatible({
+      room,
+      transcripts,
+      notes,
+      participants,
+      apiKey: apiKey || process.env.CUSTOM_AI_API_KEY || '',
+      model: resolvedModel,
+      baseUrl: resolvedBase,
+      providerLabel: '自訂模型',
+      requireKey: false,
+    });
   }
   return organizeWithBuiltin({ room, transcripts, notes, participants });
 }
 
-export async function transcribeRecordingFile({ filePath, mimeType, originalName, provider, apiKey }) {
-  const resolvedProvider = provider || (process.env.GEMINI_API_KEY ? 'gemini' : process.env.OPENAI_API_KEY ? 'openai' : '');
-  if (!resolvedProvider || resolvedProvider === 'builtin') {
-    throw new Error('錄音檔雲端精準轉錄需選擇 Gemini 或 OpenAI 並填入對應 API Key（即時通話逐字稿則可免費使用瀏覽器內建語音辨識）。');
+async function transcribeWithOpenAICompatible({
+  audioBuffer,
+  mimeType,
+  originalName,
+  apiKey,
+  model,
+  baseUrl,
+  providerLabel,
+  requireKey = true,
+}) {
+  if (requireKey && !apiKey) {
+    throw new Error(`請在「AI 設定」中填入 ${providerLabel} API Key 才能轉錄錄音檔。`);
+  }
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const cleanMime = (mimeType || 'audio/mp4').split(';')[0].trim();
+  const form = new FormData();
+  const blob = new Blob([audioBuffer], { type: cleanMime });
+  form.append('file', blob, originalName || 'recording.mp4');
+  form.append('model', model);
+  form.append('language', 'zh');
+  if (model === 'whisper-1' || model.startsWith('whisper-')) {
+    form.append('response_format', 'verbose_json');
+  } else {
+    form.append('response_format', 'json');
+  }
+
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const res = await fetch(`${cleanBase}/audio/transcriptions`, {
+    method: 'POST',
+    headers,
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`${providerLabel} (${model}) 轉錄失敗 (${res.status})：${errText.slice(0, 200)}`);
+  }
+  const json = await res.json();
+  if (Array.isArray(json.segments) && json.segments.length > 0) {
+    return json.segments
+      .map((s) => ({
+        text: (s.text || '').trim(),
+        offsetSec: Number(s.start || 0),
+      }))
+      .filter((s) => s.text.length > 0);
+  }
+  return json.text ? [{ text: json.text.trim(), offsetSec: 0 }] : [];
+}
+
+export async function transcribeRecordingFile({
+  filePath,
+  mimeType,
+  originalName,
+  provider,
+  model,
+  apiKey,
+  baseUrl,
+}) {
+  const resolvedProvider =
+    provider ||
+    (process.env.GEMINI_API_KEY
+      ? 'gemini'
+      : process.env.OPENAI_API_KEY
+        ? 'openai'
+        : process.env.GROQ_API_KEY
+          ? 'groq'
+          : '');
+
+  if (!resolvedProvider || resolvedProvider === 'builtin' || resolvedProvider === 'claude') {
+    throw new Error(
+      '錄音檔雲端轉錄請在「AI 設定 → 錄音轉逐字稿模型」選擇 Gemini、OpenAI、Groq 或自訂 Whisper 端點。',
+    );
   }
 
   const audioBuffer = fs.readFileSync(filePath);
 
   if (resolvedProvider === 'openai') {
-    const key = apiKey || process.env.OPENAI_API_KEY;
-    if (!key) throw new Error('請在「AI 設定」中填入 OpenAI API Key 才能使用 Whisper 轉錄錄音檔。');
-
-    const form = new FormData();
-    const blob = new Blob([audioBuffer], { type: mimeType || 'audio/webm' });
-    form.append('file', blob, originalName || 'recording.webm');
-    form.append('model', 'whisper-1');
-    form.append('language', 'zh');
-    form.append('response_format', 'verbose_json');
-
-    const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
+    return transcribeWithOpenAICompatible({
+      audioBuffer,
+      mimeType,
+      originalName,
+      apiKey: apiKey || process.env.OPENAI_API_KEY,
+      model: (model || 'whisper-1').trim(),
+      baseUrl: 'https://api.openai.com/v1',
+      providerLabel: 'OpenAI',
     });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenAI Whisper 轉錄失敗 (${res.status})：${errText.slice(0, 200)}`);
+  }
+
+  if (resolvedProvider === 'groq') {
+    return transcribeWithOpenAICompatible({
+      audioBuffer,
+      mimeType,
+      originalName,
+      apiKey: apiKey || process.env.GROQ_API_KEY,
+      model: (model || 'whisper-large-v3-turbo').trim(),
+      baseUrl: 'https://api.groq.com/openai/v1',
+      providerLabel: 'Groq',
+    });
+  }
+
+  if (resolvedProvider === 'custom') {
+    const resolvedBase = (baseUrl || process.env.CUSTOM_AI_BASE_URL || '').trim();
+    const resolvedModel = (model || 'whisper-1').trim();
+    if (!resolvedBase) {
+      throw new Error('請在「AI 設定」中填入自訂端點 Base URL。');
     }
-    const json = await res.json();
-    if (Array.isArray(json.segments) && json.segments.length > 0) {
-      return json.segments
-        .map((s) => ({
-          text: (s.text || '').trim(),
-          offsetSec: Number(s.start || 0),
-        }))
-        .filter((s) => s.text.length > 0);
-    }
-    return json.text ? [{ text: json.text.trim(), offsetSec: 0 }] : [];
+    return transcribeWithOpenAICompatible({
+      audioBuffer,
+      mimeType,
+      originalName,
+      apiKey: apiKey || process.env.CUSTOM_AI_API_KEY || '',
+      model: resolvedModel,
+      baseUrl: resolvedBase,
+      providerLabel: '自訂語音端點',
+      requireKey: false,
+    });
   }
 
   if (resolvedProvider === 'gemini') {
     const key = apiKey || process.env.GEMINI_API_KEY;
     if (!key) throw new Error('請在「AI 設定」中填入 Gemini API Key 才能使用 Gemini 轉錄錄音檔。');
 
+    const resolvedModel = (model || 'gemini-2.5-flash').trim();
     const base64Audio = audioBuffer.toString('base64');
-    const safeMime = (mimeType || 'audio/webm').split(';')[0];
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-      key,
-    )}`;
+    const safeMime = (mimeType || 'audio/mp4').split(';')[0].trim();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      resolvedModel,
+    )}:generateContent?key=${encodeURIComponent(key)}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -354,7 +551,7 @@ export async function transcribeRecordingFile({ filePath, mimeType, originalName
     });
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Gemini 音檔轉錄失敗 (${res.status})：${errText.slice(0, 200)}`);
+      throw new Error(`Gemini (${resolvedModel}) 音檔轉錄失敗 (${res.status})：${errText.slice(0, 200)}`);
     }
     const json = await res.json();
     const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
