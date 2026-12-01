@@ -36,6 +36,7 @@ import {
   sliceStrokeByEraserPath,
   strokeHitByEraserSegment,
 } from '../utils/eraserGeometry.js';
+import ExcelViewer from './ExcelViewer.jsx';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -329,6 +330,16 @@ export default function DocumentStage({
   const isHost = me?.role === 'host';
   const canBroadcastSync = !hostSyncOnly || isHost;
   const isPdf = activeDoc?.mime_type === 'application/pdf';
+  const isSpreadsheet = Boolean(
+    activeDoc &&
+      ([
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.ms-excel',
+        'text/csv',
+        'application/csv',
+      ].includes(activeDoc.mime_type) ||
+        /\.(xlsx|xls|csv)$/i.test(activeDoc.original_name || '')),
+  );
   const displayedPage = followSync ? syncedPage : localPage;
   const pageKey = activeDoc ? `${activeDoc.id}:${displayedPage}` : '';
   const currentRotation = pageKey
@@ -457,11 +468,20 @@ export default function DocumentStage({
 
   const handleUploadFile = async (file) => {
     if (!file) return;
+    const isOfficeConvert = /\.(docx?|pptx?)$/i.test(file.name);
     setUploading(true);
+    if (isOfficeConvert) {
+      onToast?.(`正在將「${file.name}」自動轉為 PDF，請稍候幾秒...`);
+    }
     try {
-      await uploadDocumentFile(room.code, token, file);
+      const res = await uploadDocumentFile(room.code, token, file);
       setStageMode('document');
-      onToast?.(`已上傳並同步文件「${file.name}」`, 'success');
+      onToast?.(
+        res?.convertedFromOffice
+          ? `已將「${file.name}」自動轉為 PDF 並同步至全房`
+          : `已上傳並同步文件「${file.name}」`,
+        'success',
+      );
     } catch (err) {
       onToast?.(err.message || '檔案上傳失敗', 'error');
     } finally {
@@ -536,7 +556,7 @@ export default function DocumentStage({
   // Multi-touch two-finger pinch-to-zoom + two-finger pan (tablets) & trackpad pinch-to-zoom (Mac/Windows)
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || stageMode !== 'document' || !activeDoc) return;
+    if (!viewport || stageMode !== 'document' || !activeDoc || isSpreadsheet) return;
 
     const getTouchDist = (t1, t2) =>
       Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
@@ -1081,7 +1101,7 @@ export default function DocumentStage({
             <input
               ref={fileInputRef}
               type="file"
-              accept="application/pdf,image/*"
+              accept="application/pdf,image/*,.doc,.docx,.ppt,.pptx,.xlsx,.xls,.csv"
               style={{ display: 'none' }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -1096,10 +1116,10 @@ export default function DocumentStage({
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
             >
-              <Upload size={14} /> {uploading ? '上傳中...' : '上傳 PDF／圖片'}
+              <Upload size={14} /> {uploading ? '上傳／轉檔中...' : '上傳文件'}
             </button>
 
-            {activeDoc && (
+            {activeDoc && !isSpreadsheet && (
               <>
                 <div className="segmented">
                   <button
@@ -1418,30 +1438,34 @@ export default function DocumentStage({
               )
             )}
 
-            <button
-              id="btn-rotate-left"
-              type="button"
-              className="btn btn-sm btn-icon"
-              onClick={() => rotatePage(-90)}
-              title="向左旋轉 90°"
-              aria-label="向左旋轉 90 度"
-            >
-              <RotateCcw size={14} />
-            </button>
-            <button
-              id="btn-rotate-right"
-              type="button"
-              className="btn btn-sm btn-icon"
-              onClick={() => rotatePage(90)}
-              title="向右旋轉 90°"
-              aria-label="向右旋轉 90 度"
-            >
-              <RotateCw size={14} />
-            </button>
-            {currentRotation !== 0 && (
-              <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--accent)', fontWeight: 600 }}>
-                {currentRotation}°
-              </span>
+            {!isSpreadsheet && (
+              <>
+                <button
+                  id="btn-rotate-left"
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  onClick={() => rotatePage(-90)}
+                  title="向左旋轉 90°"
+                  aria-label="向左旋轉 90 度"
+                >
+                  <RotateCcw size={14} />
+                </button>
+                <button
+                  id="btn-rotate-right"
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  onClick={() => rotatePage(90)}
+                  title="向右旋轉 90°"
+                  aria-label="向右旋轉 90 度"
+                >
+                  <RotateCw size={14} />
+                </button>
+                {currentRotation !== 0 && (
+                  <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--accent)', fontWeight: 600 }}>
+                    {currentRotation}°
+                  </span>
+                )}
+              </>
             )}
 
             <button
@@ -1501,7 +1525,7 @@ export default function DocumentStage({
             </div>
             <h2>上傳文件，開始同步討論</h2>
             <p>
-              支援上傳 PDF 簡報、合約文件或圖片檔。上傳後房間內所有成員都會立即看到同一份畫面，並可同步翻頁、旋轉方向、畫重點標註、釘選評論與顯示即時雷射游標。
+              支援上傳 PDF、Word（.docx）、PowerPoint（.pptx）、Excel（.xlsx／.csv）與圖片檔。Word／PPT 將自動轉為高畫質 PDF 供同步標註與雷射筆討論，Excel 則以原生多工作表表格呈現並支援同步聚焦儲存格。
             </p>
             <div className="empty-doc-actions">
               <button
@@ -1510,7 +1534,7 @@ export default function DocumentStage({
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <Upload size={15} /> 上傳 PDF 或圖片
+                <Upload size={15} /> 上傳 PDF／Office／圖片
               </button>
               <button
                 id="btn-load-sample-doc"
@@ -1523,6 +1547,16 @@ export default function DocumentStage({
               </button>
             </div>
           </div>
+        ) : isSpreadsheet ? (
+          <ExcelViewer
+            doc={activeDoc}
+            token={token}
+            socket={socket}
+            activeSheetIndex={displayedPage}
+            onSheetChange={goToPage}
+            onSheetCount={setNumPages}
+            zoom={zoom}
+          />
         ) : (
           <div
             ref={frameRef}

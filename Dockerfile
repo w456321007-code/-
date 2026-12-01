@@ -8,9 +8,18 @@ RUN npm --prefix client ci
 COPY client/ ./client/
 RUN npm --prefix client run build
 
-# Stage 2: Production Node.js 22 runtime (with built-in node:sqlite)
+# Stage 2: Production Node.js 22 runtime + minimal LibreOffice (Word/PPT -> PDF) + CJK fonts
 FROM node:22-slim AS runner
 WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer \
+    libreoffice-impress \
+    libreoffice-common \
+    fonts-noto-cjk \
+    fontconfig \
+  && fc-cache -f \
+  && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
 ENV PORT=3001

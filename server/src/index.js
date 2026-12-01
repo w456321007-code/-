@@ -55,6 +55,12 @@ import {
   testAiConnection,
   transcribeRecordingFile,
 } from './aiService.js';
+import {
+  convertOfficeToPdf,
+  isExcelFile,
+  isWordOrPptFile,
+  resolveSpreadsheetMime,
+} from './officeConverter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,7 +111,8 @@ const uploadDocument = multer({
   storage: documentStorage,
   limits: { fileSize: 50 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const allowed = [
+    const originalName = decodeOriginalName(file.originalname);
+    const allowedDirect = [
       'application/pdf',
       'image/png',
       'image/jpeg',
@@ -113,10 +120,18 @@ const uploadDocument = multer({
       'image/gif',
       'image/svg+xml',
     ];
-    if (allowed.includes(file.mimetype)) {
+    if (
+      allowedDirect.includes(file.mimetype) ||
+      isWordOrPptFile(originalName, file.mimetype) ||
+      isExcelFile(originalName, file.mimetype)
+    ) {
       cb(null, true);
     } else {
-      cb(new Error('僅支援上傳 PDF 與圖片檔（PNG / JPG / WebP / GIF / SVG）'));
+      cb(
+        new Error(
+          '支援上傳 PDF、圖片（PNG/JPG/WebP）、Word（.doc/.docx）、PowerPoint（.ppt/.pptx）與 Excel（.xlsx/.xls/.csv）',
+        ),
+      );
     }
   },
 });
@@ -386,19 +401,38 @@ app.post(
       return next();
     });
   },
-  (req, res) => {
+  async (req, res) => {
     if (!req.file) {
-      return res.status(400).json({ error: '請選擇要上傳的 PDF 或圖片檔案。' });
+      return res.status(400).json({ error: '請選擇要上傳的文件檔案。' });
     }
     const code = req.session.roomCode;
     const originalName = decodeOriginalName(req.file.originalname);
+    let finalFilePath = req.file.path;
+    let finalMimeType = req.file.mimetype;
+    let finalSize = req.file.size;
+    let convertedFromOffice = false;
+
+    try {
+      if (isWordOrPptFile(originalName, req.file.mimetype)) {
+        const converted = await convertOfficeToPdf(req.file.path, DOCS_DIR);
+        finalFilePath = converted.filePath;
+        finalMimeType = 'application/pdf';
+        finalSize = converted.size;
+        convertedFromOffice = true;
+      } else if (isExcelFile(originalName, req.file.mimetype)) {
+        finalMimeType = resolveSpreadsheetMime(originalName, req.file.mimetype);
+      }
+    } catch (err) {
+      return res.status(400).json({ error: err.message || '檔案轉檔失敗。' });
+    }
+
     const doc = addDocument({
       id: crypto.randomUUID(),
       roomCode: code,
       originalName,
-      mimeType: req.file.mimetype,
-      filePath: req.file.path,
-      size: req.file.size,
+      mimeType: finalMimeType,
+      filePath: finalFilePath,
+      size: finalSize,
       uploadedByDepartment: req.session.department,
       uploadedByName: req.session.name,
     });
@@ -420,7 +454,7 @@ app.post(
       currentPage: 1,
     });
 
-    return res.status(201).json({ document: payload });
+    return res.status(201).json({ document: payload, convertedFromOffice });
   },
 );
 
@@ -867,6 +901,21 @@ io.on('connection', (socket) => {
       y,
       active: active !== false,
       ts: Date.now(),
+    });
+  });
+
+  // Real-time Excel cell/row highlight sync
+  socket.on('sheet:highlight', ({ documentId, sheetIndex, row, col, cellRef }) => {
+    if (!documentId) return;
+    io.to(roomCode).emit('sheet:highlighted', {
+      socketId: socket.id,
+      documentId,
+      sheetIndex: Number(sheetIndex || 1),
+      row: Number(row),
+      col: Number(col),
+      cellRef: String(cellRef || ''),
+      by: `[${department}] ${name}`,
+      color,
     });
   });
 
