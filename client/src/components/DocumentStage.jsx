@@ -11,13 +11,17 @@ import {
   Highlighter,
   Link2,
   Link2Off,
+  Lock,
   MapPin,
   MousePointer2,
   NotebookPen,
   Pen,
+  RotateCcw,
+  RotateCw,
   Sparkles,
   Trash2,
   Undo2,
+  Unlock,
   Upload,
   ZoomIn,
   ZoomOut,
@@ -104,6 +108,62 @@ function SimpleMarkdownPreview({ content }) {
   return <div className="notes-preview">{blocks}</div>;
 }
 
+function RotatedImageView({ src, alt, zoom, rotation }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    if (!rotation || rotation === 0) return;
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (cancelled) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const baseWidth = Math.round((880 * zoom) / 100);
+      const scale = baseWidth / (img.naturalWidth || 880);
+      const drawW = Math.max(1, Math.round((img.naturalWidth || 880) * scale));
+      const drawH = Math.max(1, Math.round((img.naturalHeight || 600) * scale));
+      const swapped = rotation === 90 || rotation === 270;
+      const cssW = swapped ? drawH : drawW;
+      const cssH = swapped ? drawW : drawH;
+      const dpr = window.devicePixelRatio || 1;
+
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+      ctx.translate(cssW / 2, cssH / 2);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    };
+    img.src = src;
+    return () => {
+      cancelled = true;
+    };
+  }, [src, zoom, rotation]);
+
+  if (!rotation || rotation === 0) {
+    return (
+      <img
+        src={src}
+        alt={alt}
+        draggable={false}
+        style={{
+          width: `${Math.round((880 * zoom) / 100)}px`,
+          maxWidth: 'none',
+        }}
+      />
+    );
+  }
+
+  return <canvas ref={canvasRef} className="pdf-render-canvas" />;
+}
+
 export default function DocumentStage({
   room,
   me,
@@ -113,6 +173,9 @@ export default function DocumentStage({
   activeDocumentId,
   syncedPage,
   onSyncedPageChange,
+  hostSyncOnly,
+  rotations,
+  onRotationsChange,
   annotations,
   remoteCursors,
   notes,
@@ -127,6 +190,7 @@ export default function DocumentStage({
   // Document viewer state
   const [followSync, setFollowSync] = useState(true);
   const [localPage, setLocalPage] = useState(syncedPage || 1);
+  const [localRotations, setLocalRotations] = useState({});
   const [numPages, setNumPages] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [uploading, setUploading] = useState(false);
@@ -150,8 +214,16 @@ export default function DocumentStage({
     [documents, activeDocumentId],
   );
 
+  const isHost = me?.role === 'host';
+  const canBroadcastSync = !hostSyncOnly || isHost;
   const isPdf = activeDoc?.mime_type === 'application/pdf';
   const displayedPage = followSync ? syncedPage : localPage;
+  const pageKey = activeDoc ? `${activeDoc.id}:${displayedPage}` : '';
+  const currentRotation = pageKey
+    ? Number(
+        (followSync ? rotations?.[pageKey] : localRotations[pageKey] ?? rotations?.[pageKey]) || 0,
+      )
+    : 0;
 
   useEffect(() => {
     if (followSync) {
@@ -224,7 +296,8 @@ export default function DocumentStage({
       .then((page) => {
         if (cancelled) return null;
         const scale = (1.35 * zoom) / 100;
-        const viewport = page.getViewport({ scale });
+        const totalRotation = (((page.rotate || 0) + currentRotation) % 360 + 360) % 360;
+        const viewport = page.getViewport({ scale, rotation: totalRotation });
         const dpr = window.devicePixelRatio || 1;
         canvas.width = Math.floor(viewport.width * dpr);
         canvas.height = Math.floor(viewport.height * dpr);
@@ -251,7 +324,7 @@ export default function DocumentStage({
       cancelled = true;
       renderTask?.cancel?.();
     };
-  }, [isPdf, displayedPage, zoom, pdfLoading, activeDoc?.id, onToast]);
+  }, [isPdf, displayedPage, zoom, currentRotation, pdfLoading, activeDoc?.id, onToast]);
 
   const pageAnnotations = useMemo(() => {
     if (!activeDoc) return [];
@@ -296,9 +369,28 @@ export default function DocumentStage({
   const goToPage = (nextPage) => {
     const clamped = Math.min(Math.max(1, nextPage), numPages);
     setLocalPage(clamped);
-    if (followSync) {
+    if (followSync && canBroadcastSync) {
       onSyncedPageChange?.(clamped);
       socket?.emit('document:page', { page: clamped });
+    } else if (followSync && !canBroadcastSync) {
+      // Non-host flipping page while host locked sync automatically switches to local browse
+      setFollowSync(false);
+    }
+  };
+
+  const rotatePage = (deltaDeg) => {
+    if (!activeDoc || !pageKey) return;
+    const nextAngle = ((currentRotation + deltaDeg) % 360 + 360) % 360;
+    setLocalRotations((prev) => ({ ...prev, [pageKey]: nextAngle }));
+    if (followSync && canBroadcastSync) {
+      onRotationsChange?.((prev) => ({ ...(prev || {}), [pageKey]: nextAngle }));
+      socket?.emit('document:rotate', {
+        documentId: activeDoc.id,
+        page: displayedPage,
+        rotation: nextAngle,
+      });
+    } else if (followSync && !canBroadcastSync) {
+      setFollowSync(false);
     }
   };
 
@@ -320,6 +412,10 @@ export default function DocumentStage({
   });
 
   const selectDocument = (docId) => {
+    if (!canBroadcastSync) {
+      onToast?.('目前為「僅主持人控頁」模式，僅主持人可切換全員同步的文件。');
+      return;
+    }
     setLocalPage(1);
     onSyncedPageChange?.(1);
     socket?.emit('document:select', { documentId: docId, page: 1 });
@@ -651,11 +747,66 @@ export default function DocumentStage({
                   return next;
                 });
               }}
-              title="開啟時全員同步翻頁；關閉可先自行瀏覽其他頁"
+              title={
+                hostSyncOnly && !isHost
+                  ? '開啟時跟隨主持人頁碼；關閉可先自行瀏覽其他頁'
+                  : '開啟時全員同步翻頁與旋轉；關閉可先自行瀏覽其他頁'
+              }
             >
               {followSync ? <Link2 size={14} /> : <Link2Off size={14} />}
-              {followSync ? '全員同步中' : `獨立瀏覽（同步第 ${syncedPage} 頁）`}
+              {followSync
+                ? hostSyncOnly && !isHost
+                  ? '跟隨主持人中'
+                  : '全員同步中'
+                : `獨立瀏覽（同步第 ${syncedPage} 頁）`}
             </button>
+
+            {isHost ? (
+              <button
+                id="btn-toggle-host-sync-lock"
+                type="button"
+                className={`btn btn-sm ${hostSyncOnly ? 'btn-primary' : ''}`}
+                onClick={() =>
+                  socket?.emit('room:host-sync-only', { hostSyncOnly: !hostSyncOnly })
+                }
+                title="鎖定後僅主持人可帶領全員翻頁與旋轉，其他成員仍可自行獨立瀏覽"
+              >
+                {hostSyncOnly ? <Lock size={13} /> : <Unlock size={13} />}
+                {hostSyncOnly ? '僅主持人控頁' : '全員皆可控頁'}
+              </button>
+            ) : (
+              hostSyncOnly && (
+                <span className="badge badge-amber" title="主持人已鎖定同步控頁權限">
+                  <Lock size={11} /> 主持人主控
+                </span>
+              )
+            )}
+
+            <button
+              id="btn-rotate-left"
+              type="button"
+              className="btn btn-sm btn-icon"
+              onClick={() => rotatePage(-90)}
+              title="向左旋轉 90°"
+              aria-label="向左旋轉 90 度"
+            >
+              <RotateCcw size={14} />
+            </button>
+            <button
+              id="btn-rotate-right"
+              type="button"
+              className="btn btn-sm btn-icon"
+              onClick={() => rotatePage(90)}
+              title="向右旋轉 90°"
+              aria-label="向右旋轉 90 度"
+            >
+              <RotateCw size={14} />
+            </button>
+            {currentRotation !== 0 && (
+              <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--accent)', fontWeight: 600 }}>
+                {currentRotation}°
+              </span>
+            )}
 
             <button
               type="button"
@@ -714,7 +865,7 @@ export default function DocumentStage({
             </div>
             <h2>上傳文件，開始同步討論</h2>
             <p>
-              支援上傳 PDF 簡報、合約文件或圖片檔。上傳後房間內所有成員都會立即看到同一份畫面，並可同步翻頁、畫重點標註、釘選評論與顯示即時雷射游標。
+              支援上傳 PDF 簡報、合約文件或圖片檔。上傳後房間內所有成員都會立即看到同一份畫面，並可同步翻頁、旋轉方向、畫重點標註、釘選評論與顯示即時雷射游標。
             </p>
             <div className="empty-doc-actions">
               <button
@@ -763,14 +914,11 @@ export default function DocumentStage({
                 <canvas ref={pdfCanvasRef} className="pdf-render-canvas" />
               </>
             ) : (
-              <img
+              <RotatedImageView
                 src={documentFileUrl(activeDoc.id, token)}
                 alt={activeDoc.original_name}
-                draggable={false}
-                style={{
-                  width: `${Math.round((880 * zoom) / 100)}px`,
-                  maxWidth: 'none',
-                }}
+                zoom={zoom}
+                rotation={currentRotation}
               />
             )}
 

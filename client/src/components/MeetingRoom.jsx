@@ -46,6 +46,8 @@ export default function MeetingRoom({ session, onLeave }) {
     initialRoom.activeDocumentId || null,
   );
   const [syncedPage, setSyncedPage] = useState(initialRoom.currentPage || 1);
+  const [hostSyncOnly, setHostSyncOnly] = useState(Boolean(initialRoom.hostSyncOnly));
+  const [rotations, setRotations] = useState(initialRoom.rotations || {});
   const [annotations, setAnnotations] = useState([]);
   const [remoteCursors, setRemoteCursors] = useState({});
   const [notes, setNotes] = useState(initialRoom.notes || '');
@@ -58,7 +60,13 @@ export default function MeetingRoom({ session, onLeave }) {
   const [remoteInterims, setRemoteInterims] = useState({});
   const [messages, setMessages] = useState([]);
   const [summary, setSummary] = useState(null);
-  const [serverEnvKeys, setServerEnvKeys] = useState({ gemini: false, openai: false });
+  const [serverEnvKeys, setServerEnvKeys] = useState({
+    gemini: false,
+    openai: false,
+    claude: false,
+    groq: false,
+    custom: false,
+  });
 
   const [showVideoStrip, setShowVideoStrip] = useState(true);
   const [showAiModal, setShowAiModal] = useState(false);
@@ -98,6 +106,8 @@ export default function MeetingRoom({ session, onLeave }) {
         setDocuments(data.documents || []);
         setActiveDocumentId(data.room.activeDocumentId || data.documents?.[0]?.id || null);
         setSyncedPage(data.room.currentPage || 1);
+        setHostSyncOnly(Boolean(data.room.hostSyncOnly));
+        setRotations(data.room.rotations || {});
         setAnnotations(data.annotations || []);
         setNotes(data.room.notes || '');
         setNotesMeta({
@@ -170,6 +180,19 @@ export default function MeetingRoom({ session, onLeave }) {
 
     s.on('document:page-changed', ({ page }) => {
       if (page) setSyncedPage(page);
+    });
+
+    s.on('room:host-sync-updated', ({ hostSyncOnly: enabled, by }) => {
+      setHostSyncOnly(Boolean(enabled));
+      pushToast(
+        enabled
+          ? `${by} 已開啟「僅主持人控頁」模式（與會者仍可切至獨立瀏覽）`
+          : `${by} 已開放全員皆可同步翻頁與調整文件方向`,
+      );
+    });
+
+    s.on('document:rotated', ({ rotations: nextRotations }) => {
+      if (nextRotations) setRotations(nextRotations);
     });
 
     s.on('annotation:added', (ann) => {
@@ -381,6 +404,9 @@ export default function MeetingRoom({ session, onLeave }) {
             activeDocumentId={activeDocumentId}
             syncedPage={syncedPage}
             onSyncedPageChange={setSyncedPage}
+            hostSyncOnly={hostSyncOnly}
+            rotations={rotations}
+            onRotationsChange={setRotations}
             annotations={annotations}
             remoteCursors={remoteCursors}
             notes={notes}

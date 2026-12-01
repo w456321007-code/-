@@ -34,6 +34,8 @@ db.exec(`
     host_name TEXT NOT NULL,
     active_document_id TEXT,
     current_page INTEGER NOT NULL DEFAULT 1,
+    host_sync_only INTEGER NOT NULL DEFAULT 0,
+    rotations_json TEXT NOT NULL DEFAULT '{}',
     notes TEXT NOT NULL DEFAULT '',
     notes_updated_by TEXT,
     notes_updated_at TEXT,
@@ -177,6 +179,18 @@ export function listParticipantsHistory(roomCode) {
     .all(roomCode);
 }
 
+// Safe column migrations for existing databases
+for (const sql of [
+  'ALTER TABLE rooms ADD COLUMN host_sync_only INTEGER NOT NULL DEFAULT 0',
+  "ALTER TABLE rooms ADD COLUMN rotations_json TEXT NOT NULL DEFAULT '{}'",
+]) {
+  try {
+    db.exec(sql);
+  } catch {
+    // column already exists
+  }
+}
+
 export function updateRoomActiveDocument(roomCode, documentId, page = 1) {
   db.prepare(
     `UPDATE rooms SET active_document_id = ?, current_page = ? WHERE code = ?`,
@@ -185,6 +199,37 @@ export function updateRoomActiveDocument(roomCode, documentId, page = 1) {
 
 export function updateRoomPage(roomCode, page) {
   db.prepare(`UPDATE rooms SET current_page = ? WHERE code = ?`).run(page, roomCode);
+}
+
+export function updateRoomHostSyncOnly(roomCode, hostSyncOnly) {
+  db.prepare(`UPDATE rooms SET host_sync_only = ? WHERE code = ?`).run(
+    hostSyncOnly ? 1 : 0,
+    roomCode,
+  );
+  return Boolean(hostSyncOnly);
+}
+
+export function updateRoomRotation(roomCode, documentId, page, rotation) {
+  const room = getRoomByCode(roomCode);
+  if (!room) return {};
+  let map = {};
+  try {
+    map = JSON.parse(room.rotations_json || '{}');
+  } catch {
+    map = {};
+  }
+  const normalized = ((Number(rotation || 0) % 360) + 360) % 360;
+  const key = `${documentId}:${Number(page || 1)}`;
+  if (normalized === 0) {
+    delete map[key];
+  } else {
+    map[key] = normalized;
+  }
+  db.prepare(`UPDATE rooms SET rotations_json = ? WHERE code = ?`).run(
+    JSON.stringify(map),
+    roomCode,
+  );
+  return map;
 }
 
 export function updateRoomNotes(roomCode, notes, updatedBy) {

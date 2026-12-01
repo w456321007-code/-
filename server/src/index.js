@@ -42,8 +42,10 @@ import {
   logParticipantJoin,
   saveSummary,
   updateRoomActiveDocument,
+  updateRoomHostSyncOnly,
   updateRoomNotes,
   updateRoomPage,
+  updateRoomRotation,
   updateTranscript,
 } from './db.js';
 import {
@@ -160,6 +162,12 @@ function requireRoomAuth(req, res, next) {
 }
 
 function sanitizeRoom(room) {
+  let rotations = {};
+  try {
+    rotations = JSON.parse(room.rotations_json || '{}');
+  } catch {
+    rotations = {};
+  }
   return {
     code: room.code,
     title: room.title,
@@ -167,6 +175,8 @@ function sanitizeRoom(room) {
     hostName: room.host_name,
     activeDocumentId: room.active_document_id,
     currentPage: room.current_page,
+    hostSyncOnly: Boolean(room.host_sync_only),
+    rotations,
     notes: room.notes,
     notesUpdatedBy: room.notes_updated_by,
     notesUpdatedAt: room.notes_updated_at,
@@ -695,9 +705,21 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Host-only sync control toggle
+  socket.on('room:host-sync-only', ({ hostSyncOnly }) => {
+    if (role !== 'host') return;
+    const enabled = updateRoomHostSyncOnly(roomCode, Boolean(hostSyncOnly));
+    io.to(roomCode).emit('room:host-sync-updated', {
+      hostSyncOnly: enabled,
+      by: `[${department}] ${name}`,
+    });
+  });
+
   // Document sync
   socket.on('document:select', ({ documentId, page = 1 }) => {
     if (!documentId) return;
+    const currentRoom = getRoomByCode(roomCode);
+    if (currentRoom?.host_sync_only && role !== 'host') return;
     updateRoomActiveDocument(roomCode, documentId, page);
     io.to(roomCode).emit('document:selected', {
       documentId,
@@ -707,10 +729,26 @@ io.on('connection', (socket) => {
   });
 
   socket.on('document:page', ({ page }) => {
+    const currentRoom = getRoomByCode(roomCode);
+    if (currentRoom?.host_sync_only && role !== 'host') return;
     const pageNum = Math.max(1, Number(page || 1));
     updateRoomPage(roomCode, pageNum);
     io.to(roomCode).emit('document:page-changed', {
       page: pageNum,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  socket.on('document:rotate', ({ documentId, page = 1, rotation = 0 }) => {
+    if (!documentId) return;
+    const currentRoom = getRoomByCode(roomCode);
+    if (currentRoom?.host_sync_only && role !== 'host') return;
+    const rotations = updateRoomRotation(roomCode, documentId, page, rotation);
+    io.to(roomCode).emit('document:rotated', {
+      documentId,
+      page: Number(page || 1),
+      rotation: ((Number(rotation || 0) % 360) + 360) % 360,
+      rotations,
       by: `[${department}] ${name}`,
     });
   });
