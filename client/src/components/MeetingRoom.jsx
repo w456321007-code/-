@@ -206,6 +206,14 @@ export default function MeetingRoom({ session, onLeave }) {
       setAnnotations((prev) => prev.filter((a) => a.id !== annotationId));
     });
 
+    s.on('annotation:replaced', ({ removeIds = [], added = [] }) => {
+      const removeSet = new Set(removeIds);
+      setAnnotations((prev) => [
+        ...prev.filter((a) => !removeSet.has(a.id)),
+        ...added,
+      ]);
+    });
+
     s.on('annotation:cleared', ({ documentId, page }) => {
       setAnnotations((prev) =>
         prev.filter(

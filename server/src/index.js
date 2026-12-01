@@ -805,6 +805,29 @@ io.on('connection', (socket) => {
     io.to(roomCode).emit('annotation:deleted', { annotationId });
   });
 
+  socket.on('annotation:replace', ({ removeIds = [], addItems = [] }) => {
+    if (!Array.isArray(removeIds) || removeIds.length === 0) return;
+    for (const id of removeIds) {
+      if (id) deleteAnnotation(roomCode, id);
+    }
+    const added = [];
+    for (const item of Array.isArray(addItems) ? addItems : []) {
+      if (!item?.documentId || !item?.type || !item?.data) continue;
+      const saved = addAnnotation({
+        id: crypto.randomUUID(),
+        roomCode,
+        documentId: item.documentId,
+        page: Number(item.page || 1),
+        type: item.type,
+        data: item.data,
+        authorDepartment: item.authorDepartment || department,
+        authorName: item.authorName || name,
+      });
+      added.push(saved);
+    }
+    io.to(roomCode).emit('annotation:replaced', { removeIds, added });
+  });
+
   socket.on('annotation:clear', ({ documentId, page }) => {
     if (!documentId) return;
     const pageNum = Number(page || 1);

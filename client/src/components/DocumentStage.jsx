@@ -8,6 +8,7 @@ import {
   Eye,
   FilePlus2,
   FileText,
+  Hand,
   Highlighter,
   Link2,
   Link2Off,
@@ -29,6 +30,10 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { documentFileUrl, uploadDocumentFile } from '../utils/api.js';
+import {
+  sliceStrokeByEraserPath,
+  strokeHitByEraserSegment,
+} from '../utils/eraserGeometry.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -205,21 +210,37 @@ export default function DocumentStage({
   const [localRotations, setLocalRotations] = useState({});
   const [numPages, setNumPages] = useState(1);
   const [zoom, setZoom] = useState(100);
+  const [pinchScale, setPinchScale] = useState(1);
   const [uploading, setUploading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
 
   // Annotation state
-  const [tool, setTool] = useState('pointer'); // 'pointer' | 'pen' | 'highlight' | 'pin'
+  const [tool, setTool] = useState('pointer'); // 'pointer' | 'pen' | 'highlight' | 'eraser-precision' | 'eraser-stroke' | 'pin'
   const [color, setColor] = useState(STROKE_COLORS[0]);
+  const [eraserSizePx, setEraserSizePx] = useState(18);
+  const [eraserCursor, setEraserCursor] = useState(null); // { x, y }
   const [draftPoints, setDraftPoints] = useState(null);
+  const [precisionPreview, setPrecisionPreview] = useState(null); // { hiddenIds: Set, previewStrokes: [] }
   const [pendingPin, setPendingPin] = useState(null); // { x, y }
   const [pinText, setPinText] = useState('');
 
   const fileInputRef = useRef(null);
   const pdfDocRef = useRef(null);
   const pdfCanvasRef = useRef(null);
+  const viewportRef = useRef(null);
   const frameRef = useRef(null);
   const lastCursorEmitRef = useRef(0);
+  const zoomRef = useRef(zoom);
+  const pinchStateRef = useRef(null);
+  const isPinchingRef = useRef(false);
+  const mousePanRef = useRef(null);
+  const activeEraserPathRef = useRef(null);
+  const strokeErasedIdsRef = useRef(new Set());
+  const activeTouchPointerIdRef = useRef(null);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
 
   const activeDoc = useMemo(
     () => documents.find((d) => d.id === activeDocumentId) || documents[0] || null,
@@ -433,6 +454,131 @@ export default function DocumentStage({
     socket?.emit('document:select', { documentId: docId, page: 1 });
   };
 
+  // Multi-touch two-finger pinch-to-zoom + two-finger pan (tablets) & trackpad pinch-to-zoom (Mac/Windows)
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || stageMode !== 'document' || !activeDoc) return;
+
+    const getTouchDist = (t1, t2) =>
+      Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+    const getTouchMid = (t1, t2) => ({
+      x: (t1.clientX + t2.clientX) / 2,
+      y: (t1.clientY + t2.clientY) / 2,
+    });
+
+    const onTouchStart = (e) => {
+      if (e.touches.length === 2) {
+        // Two fingers immediately switch into pinch-zoom + pan and cancel any 1-finger stroke
+        e.preventDefault();
+        isPinchingRef.current = true;
+        setDraftPoints(null);
+        activeEraserPathRef.current = null;
+        setPrecisionPreview(null);
+
+        const dist = getTouchDist(e.touches[0], e.touches[1]);
+        const mid = getTouchMid(e.touches[0], e.touches[1]);
+        pinchStateRef.current = {
+          startDist: Math.max(10, dist),
+          startZoom: zoomRef.current,
+          lastZoom: zoomRef.current,
+          startMidX: mid.x,
+          startMidY: mid.y,
+          startScrollLeft: viewport.scrollLeft,
+          startScrollTop: viewport.scrollTop,
+        };
+      }
+    };
+
+    const onTouchMove = (e) => {
+      if (e.touches.length === 2 && pinchStateRef.current) {
+        e.preventDefault();
+        const st = pinchStateRef.current;
+        const dist = getTouchDist(e.touches[0], e.touches[1]);
+        const mid = getTouchMid(e.touches[0], e.touches[1]);
+        const rawScale = dist / st.startDist;
+        const nextZoom = Math.round(
+          Math.min(300, Math.max(50, st.startZoom * rawScale)),
+        );
+        st.lastZoom = nextZoom;
+        setPinchScale(nextZoom / st.startZoom);
+
+        // Simultaneous two-finger pan
+        viewport.scrollLeft = st.startScrollLeft - (mid.x - st.startMidX);
+        viewport.scrollTop = st.startScrollTop - (mid.y - st.startMidY);
+      }
+    };
+
+    const finishPinch = (e) => {
+      if (pinchStateRef.current && (!e.touches || e.touches.length < 2)) {
+        const st = pinchStateRef.current;
+        const ratio = st.lastZoom / st.startZoom;
+        const curScrollLeft = viewport.scrollLeft;
+        const curScrollTop = viewport.scrollTop;
+        const vpRect = viewport.getBoundingClientRect();
+        const focalX = st.startMidX - vpRect.left;
+        const focalY = st.startMidY - vpRect.top;
+
+        pinchStateRef.current = null;
+        setPinchScale(1);
+        setZoom(st.lastZoom);
+
+        window.requestAnimationFrame(() => {
+          viewport.scrollLeft = Math.max(0, (curScrollLeft + focalX) * ratio - focalX);
+          viewport.scrollTop = Math.max(0, (curScrollTop + focalY) * ratio - focalY);
+        });
+
+        window.setTimeout(() => {
+          isPinchingRef.current = false;
+        }, 80);
+      }
+    };
+
+    // MacBook / Windows trackpad two-finger pinch fires wheel events with ctrlKey === true
+    const onWheel = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const prevZoom = zoomRef.current;
+      const factor = 1 - e.deltaY * 0.008;
+      const nextZoom = Math.round(Math.min(300, Math.max(50, prevZoom * factor)));
+      if (nextZoom === prevZoom) return;
+
+      const ratio = nextZoom / prevZoom;
+      const rect = viewport.getBoundingClientRect();
+      const focalX = e.clientX - rect.left;
+      const focalY = e.clientY - rect.top;
+      const prevLeft = viewport.scrollLeft;
+      const prevTop = viewport.scrollTop;
+
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
+      window.requestAnimationFrame(() => {
+        viewport.scrollLeft = Math.max(0, (prevLeft + focalX) * ratio - focalX);
+        viewport.scrollTop = Math.max(0, (prevTop + focalY) * ratio - focalY);
+      });
+    };
+
+    // Prevent Safari page-level gesture zoom inside the document viewport
+    const preventSafariGesture = (e) => e.preventDefault();
+
+    viewport.addEventListener('touchstart', onTouchStart, { passive: false });
+    viewport.addEventListener('touchmove', onTouchMove, { passive: false });
+    viewport.addEventListener('touchend', finishPinch);
+    viewport.addEventListener('touchcancel', finishPinch);
+    viewport.addEventListener('wheel', onWheel, { passive: false });
+    viewport.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    viewport.addEventListener('gesturechange', preventSafariGesture, { passive: false });
+
+    return () => {
+      viewport.removeEventListener('touchstart', onTouchStart);
+      viewport.removeEventListener('touchmove', onTouchMove);
+      viewport.removeEventListener('touchend', finishPinch);
+      viewport.removeEventListener('touchcancel', finishPinch);
+      viewport.removeEventListener('wheel', onWheel);
+      viewport.removeEventListener('gesturestart', preventSafariGesture);
+      viewport.removeEventListener('gesturechange', preventSafariGesture);
+    };
+  }, [stageMode, activeDoc]);
+
   const getNormalizedPoint = (e) => {
     const rect = frameRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return null;
@@ -441,10 +587,91 @@ export default function DocumentStage({
     return { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) };
   };
 
+  const getEraserMetrics = () => {
+    const rect = frameRef.current?.getBoundingClientRect();
+    if (!rect || rect.height === 0) return { radiusY: 0.02, aspect: 1 };
+    const aspect = rect.width / rect.height;
+    const radiusY = (eraserSizePx / 2) / rect.height;
+    return { radiusY: Math.max(0.006, radiusY), aspect };
+  };
+
+  const runStrokeEraserAt = (fromPt, toPt) => {
+    const { radiusY, aspect } = getEraserMetrics();
+    const hitRadius = Math.max(radiusY, 0.014);
+    for (const ann of pageAnnotations) {
+      if (ann.type !== 'stroke' && ann.type !== 'highlight') continue;
+      if (strokeErasedIdsRef.current.has(ann.id)) continue;
+      const pts = ann.data?.points;
+      if (strokeHitByEraserSegment(pts, fromPt, toPt, hitRadius, aspect)) {
+        strokeErasedIdsRef.current.add(ann.id);
+        socket?.emit('annotation:delete', { annotationId: ann.id });
+      }
+    }
+  };
+
+  const computePrecisionPreview = (eraserPath) => {
+    const { radiusY, aspect } = getEraserMetrics();
+    const hiddenIds = new Set();
+    const previewStrokes = [];
+    const addItems = [];
+    const removeIds = [];
+
+    for (const ann of pageAnnotations) {
+      if (ann.type !== 'stroke' && ann.type !== 'highlight') continue;
+      const pts = ann.data?.points;
+      if (!pts?.length) continue;
+      const extraRadius = ann.type === 'highlight' ? radiusY * 1.3 : radiusY;
+      const { changed, segments } = sliceStrokeByEraserPath(
+        pts,
+        eraserPath,
+        extraRadius,
+        aspect,
+      );
+      if (changed) {
+        hiddenIds.add(ann.id);
+        removeIds.push(ann.id);
+        segments.forEach((seg, idx) => {
+          previewStrokes.push({
+            id: `${ann.id}-prev-${idx}`,
+            type: ann.type,
+            color: ann.data?.color || '#0F5C5C',
+            points: seg,
+          });
+          addItems.push({
+            documentId: ann.documentId,
+            page: ann.page,
+            type: ann.type,
+            data: { ...ann.data, points: seg },
+            authorDepartment: ann.authorDepartment,
+            authorName: ann.authorName,
+          });
+        });
+      }
+    }
+    return { hiddenIds, previewStrokes, removeIds, addItems };
+  };
+
   const handlePointerDown = (e) => {
-    if (!activeDoc) return;
+    if (!activeDoc || isPinchingRef.current) return;
+    // Ignore secondary touch pointers during multi-touch
+    if (e.pointerType === 'touch' && !e.isPrimary) return;
+
     const pt = getNormalizedPoint(e);
     if (!pt) return;
+
+    // In pointer/pan mode: mouse drag pans the zoomed document smoothly; touch uses native scrolling
+    if (tool === 'pointer') {
+      if (e.pointerType === 'mouse' && e.button === 0 && viewportRef.current) {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        mousePanRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          scrollLeft: viewportRef.current.scrollLeft,
+          scrollTop: viewportRef.current.scrollTop,
+        };
+      }
+      return;
+    }
 
     if (tool === 'pin') {
       setPendingPin(pt);
@@ -453,15 +680,55 @@ export default function DocumentStage({
     }
 
     if (tool === 'pen' || tool === 'highlight') {
+      activeTouchPointerIdRef.current = e.pointerId;
       e.currentTarget.setPointerCapture?.(e.pointerId);
       setDraftPoints([pt]);
+      return;
+    }
+
+    if (tool === 'eraser-stroke') {
+      activeTouchPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      strokeErasedIdsRef.current = new Set();
+      activeEraserPathRef.current = [pt];
+      setEraserCursor(pt);
+      runStrokeEraserAt(pt, pt);
+      return;
+    }
+
+    if (tool === 'eraser-precision') {
+      activeTouchPointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      activeEraserPathRef.current = [pt];
+      setEraserCursor(pt);
+      const preview = computePrecisionPreview([pt]);
+      if (preview.removeIds.length > 0) {
+        setPrecisionPreview({
+          hiddenIds: preview.hiddenIds,
+          previewStrokes: preview.previewStrokes,
+        });
+      }
     }
   };
 
   const handlePointerMove = (e) => {
-    if (!activeDoc) return;
+    if (!activeDoc || isPinchingRef.current) return;
+
+    // Mouse drag panning in pointer mode
+    if (tool === 'pointer' && mousePanRef.current && viewportRef.current) {
+      const dx = e.clientX - mousePanRef.current.startX;
+      const dy = e.clientY - mousePanRef.current.startY;
+      viewportRef.current.scrollLeft = mousePanRef.current.scrollLeft - dx;
+      viewportRef.current.scrollTop = mousePanRef.current.scrollTop - dy;
+      return;
+    }
+
     const pt = getNormalizedPoint(e);
     if (!pt) return;
+
+    if (tool === 'eraser-precision' || tool === 'eraser-stroke') {
+      setEraserCursor(pt);
+    }
 
     // Throttle remote cursor broadcast
     const now = Date.now();
@@ -476,35 +743,89 @@ export default function DocumentStage({
       });
     }
 
+    if (activeTouchPointerIdRef.current !== null && e.pointerId !== activeTouchPointerIdRef.current) {
+      return;
+    }
+
     if (draftPoints) {
       setDraftPoints((prev) => {
         if (!prev) return null;
         const last = prev[prev.length - 1];
         const dist = Math.hypot(pt.x - last.x, pt.y - last.y);
-        if (dist < 0.003) return prev;
+        if (dist < 0.0025) return prev;
         return [...prev, pt];
       });
+      return;
+    }
+
+    if (tool === 'eraser-stroke' && activeEraserPathRef.current) {
+      const prevPt = activeEraserPathRef.current[activeEraserPathRef.current.length - 1];
+      activeEraserPathRef.current.push(pt);
+      runStrokeEraserAt(prevPt, pt);
+      return;
+    }
+
+    if (tool === 'eraser-precision' && activeEraserPathRef.current) {
+      const prevPt = activeEraserPathRef.current[activeEraserPathRef.current.length - 1];
+      if (Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y) >= 0.0025) {
+        activeEraserPathRef.current.push(pt);
+        const preview = computePrecisionPreview(activeEraserPathRef.current);
+        if (preview.removeIds.length > 0) {
+          setPrecisionPreview({
+            hiddenIds: preview.hiddenIds,
+            previewStrokes: preview.previewStrokes,
+          });
+        }
+      }
     }
   };
 
   const handlePointerUp = () => {
-    if (!activeDoc || !draftPoints) return;
-    if (draftPoints.length >= 2) {
-      socket?.emit('annotation:add', {
-        documentId: activeDoc.id,
-        page: displayedPage,
-        type: tool === 'highlight' ? 'highlight' : 'stroke',
-        data: {
-          points: draftPoints,
-          color,
-          width: tool === 'highlight' ? 18 : 3,
-        },
-      });
+    mousePanRef.current = null;
+    activeTouchPointerIdRef.current = null;
+
+    if (!activeDoc) return;
+
+    if (draftPoints) {
+      if (draftPoints.length >= 2) {
+        socket?.emit('annotation:add', {
+          documentId: activeDoc.id,
+          page: displayedPage,
+          type: tool === 'highlight' ? 'highlight' : 'stroke',
+          data: {
+            points: draftPoints,
+            color,
+            width: tool === 'highlight' ? 18 : 3,
+          },
+        });
+      }
+      setDraftPoints(null);
+      return;
     }
-    setDraftPoints(null);
+
+    if (tool === 'eraser-stroke' && activeEraserPathRef.current) {
+      activeEraserPathRef.current = null;
+      strokeErasedIdsRef.current = new Set();
+      return;
+    }
+
+    if (tool === 'eraser-precision' && activeEraserPathRef.current) {
+      const path = activeEraserPathRef.current;
+      activeEraserPathRef.current = null;
+      const result = computePrecisionPreview(path);
+      setPrecisionPreview(null);
+      if (result.removeIds.length > 0) {
+        socket?.emit('annotation:replace', {
+          removeIds: result.removeIds,
+          addItems: result.addItems,
+        });
+      }
+    }
   };
 
   const handlePointerLeave = () => {
+    mousePanRef.current = null;
+    setEraserCursor(null);
     if (activeDoc) {
       socket?.emit('cursor:move', {
         documentId: activeDoc.id,
@@ -621,15 +942,15 @@ export default function DocumentStage({
                     type="button"
                     className={tool === 'pointer' ? 'active' : ''}
                     onClick={() => setTool('pointer')}
-                    title="雷射游標同步"
+                    title="單指拖曳移動文件＋雷射游標同步"
                   >
-                    <MousePointer2 size={14} /> 指標
+                    <Hand size={14} /> 移動／指標
                   </button>
                   <button
                     type="button"
                     className={tool === 'pen' ? 'active' : ''}
                     onClick={() => setTool('pen')}
-                    title="畫筆標註"
+                    title="畫筆標註（兩指可隨時縮放與移動）"
                   >
                     <Pen size={14} /> 畫筆
                   </button>
@@ -640,6 +961,24 @@ export default function DocumentStage({
                     title="螢光筆重點"
                   >
                     <Highlighter size={14} /> 螢光筆
+                  </button>
+                  <button
+                    id="btn-tool-eraser-precision"
+                    type="button"
+                    className={tool === 'eraser-precision' ? 'active' : ''}
+                    onClick={() => setTool('eraser-precision')}
+                    title="精準擦子：只擦掉碰到的部分筆跡"
+                  >
+                    <Eraser size={14} /> 精準擦子
+                  </button>
+                  <button
+                    id="btn-tool-eraser-stroke"
+                    type="button"
+                    className={tool === 'eraser-stroke' ? 'active' : ''}
+                    onClick={() => setTool('eraser-stroke')}
+                    title="筆畫擦子：碰到即整筆刪除"
+                  >
+                    <MousePointer2 size={14} /> 筆畫擦子
                   </button>
                   <button
                     type="button"
@@ -666,6 +1005,26 @@ export default function DocumentStage({
                   </div>
                 )}
 
+                {tool === 'eraser-precision' && (
+                  <div className="segmented" title="精準擦子粗細">
+                    {[
+                      { label: '小', px: 10 },
+                      { label: '中', px: 18 },
+                      { label: '大', px: 30 },
+                    ].map((sz) => (
+                      <button
+                        key={sz.px}
+                        type="button"
+                        className={eraserSizePx === sz.px ? 'active' : ''}
+                        onClick={() => setEraserSizePx(sz.px)}
+                        style={{ padding: '4px 8px', fontSize: 11.5 }}
+                      >
+                        {sz.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   className="btn btn-sm btn-icon"
@@ -678,9 +1037,9 @@ export default function DocumentStage({
                   type="button"
                   className="btn btn-sm btn-icon"
                   onClick={handleClearPage}
-                  title="清除本頁標註"
+                  title="清空本頁所有標註"
                 >
-                  <Eraser size={14} />
+                  <Trash2 size={14} />
                 </button>
               </>
             )}
@@ -843,18 +1202,18 @@ export default function DocumentStage({
             <button
               type="button"
               className="btn btn-sm btn-icon"
-              onClick={() => setZoom((z) => Math.max(70, z - 15))}
+              onClick={() => setZoom((z) => Math.max(50, z - 20))}
               aria-label="縮小"
             >
               <ZoomOut size={14} />
             </button>
-            <span style={{ fontSize: 12, fontFamily: 'var(--font-mono)', minWidth: 38, textAlign: 'center' }}>
-              {zoom}%
+            <span style={{ fontSize: 12, fontFamily: 'var(--font-mono)', minWidth: 42, textAlign: 'center' }}>
+              {Math.round(zoom * pinchScale)}%
             </span>
             <button
               type="button"
               className="btn btn-sm btn-icon"
-              onClick={() => setZoom((z) => Math.min(175, z + 15))}
+              onClick={() => setZoom((z) => Math.min(300, z + 20))}
               aria-label="放大"
             >
               <ZoomIn size={14} />
@@ -863,7 +1222,7 @@ export default function DocumentStage({
         </div>
       )}
 
-      <div className="stage-viewport">
+      <div ref={viewportRef} className="stage-viewport">
         {stageMode === 'notes' ? (
           <div className="notes-workspace">
             <div className="notes-header">
@@ -922,18 +1281,24 @@ export default function DocumentStage({
         ) : (
           <div
             ref={frameRef}
-            className="doc-canvas-frame"
+            className={`doc-canvas-frame ${
+              tool === 'pointer' ? 'pan-mode' : 'drawing-mode'
+            }`}
             style={{
               cursor:
                 tool === 'pen' || tool === 'highlight'
                   ? 'crosshair'
-                  : tool === 'pin'
-                    ? 'cell'
-                    : 'default',
+                  : tool === 'eraser-precision' || tool === 'eraser-stroke'
+                    ? 'none'
+                    : tool === 'pin'
+                      ? 'cell'
+                      : 'grab',
+              transform: pinchScale !== 1 ? `scale(${pinchScale})` : undefined,
             }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
             onPointerLeave={handlePointerLeave}
           >
             {isPdf ? (
@@ -961,7 +1326,11 @@ export default function DocumentStage({
               preserveAspectRatio="none"
             >
               {pageAnnotations
-                .filter((a) => a.type === 'stroke' || a.type === 'highlight')
+                .filter(
+                  (a) =>
+                    (a.type === 'stroke' || a.type === 'highlight') &&
+                    !precisionPreview?.hiddenIds?.has(a.id),
+                )
                 .map((a) => {
                   const pts = (a.data?.points || [])
                     .map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`)
@@ -981,6 +1350,25 @@ export default function DocumentStage({
                   );
                 })}
 
+              {precisionPreview?.previewStrokes?.map((s) => {
+                const pts = (s.points || [])
+                  .map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`)
+                  .join(' ');
+                return (
+                  <polyline
+                    key={s.id}
+                    points={pts}
+                    fill="none"
+                    stroke={s.color}
+                    strokeWidth={s.type === 'highlight' ? 18 : 3.2}
+                    strokeOpacity={s.type === 'highlight' ? 0.34 : 0.92}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })}
+
               {draftPoints && draftPoints.length >= 2 && (
                 <polyline
                   points={draftPoints
@@ -996,6 +1384,18 @@ export default function DocumentStage({
                 />
               )}
             </svg>
+
+            {(tool === 'eraser-precision' || tool === 'eraser-stroke') && eraserCursor && (
+              <div
+                className="eraser-cursor-ring"
+                style={{
+                  left: `${eraserCursor.x * 100}%`,
+                  top: `${eraserCursor.y * 100}%`,
+                  width: `${tool === 'eraser-stroke' ? 22 : eraserSizePx}px`,
+                  height: `${tool === 'eraser-stroke' ? 22 : eraserSizePx}px`,
+                }}
+              />
+            )}
 
             {/* Pinned Comments Layer */}
             <div className="pin-layer">
