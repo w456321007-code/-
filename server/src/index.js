@@ -577,12 +577,16 @@ app.get('/api/rooms/:code/export', requireRoomAuth, (req, res) => {
 });
 
 // Serve PDF.js CMap and standard font assets for Traditional Chinese / CJK PDFs
-const pdfjsPkgDir = path.resolve(__dirname, '../../client/node_modules/pdfjs-dist');
-if (fs.existsSync(path.join(pdfjsPkgDir, 'cmaps'))) {
-  app.use('/pdfjs/cmaps', express.static(path.join(pdfjsPkgDir, 'cmaps')));
-}
-if (fs.existsSync(path.join(pdfjsPkgDir, 'standard_fonts'))) {
-  app.use('/pdfjs/standard_fonts', express.static(path.join(pdfjsPkgDir, 'standard_fonts')));
+const pdfjsCandidates = [
+  path.resolve(__dirname, '../public/pdfjs'),
+  path.resolve(__dirname, '../../client/node_modules/pdfjs-dist'),
+];
+const pdfjsBase = pdfjsCandidates.find((dir) => fs.existsSync(path.join(dir, 'cmaps')));
+if (pdfjsBase) {
+  app.use('/pdfjs/cmaps', express.static(path.join(pdfjsBase, 'cmaps')));
+  if (fs.existsSync(path.join(pdfjsBase, 'standard_fonts'))) {
+    app.use('/pdfjs/standard_fonts', express.static(path.join(pdfjsBase, 'standard_fonts')));
+  }
 }
 
 // Serve built client in production if present
@@ -831,6 +835,6 @@ io.on('connection', (socket) => {
   });
 });
 
-httpServer.listen(PORT, () => {
-  console.log(`[DocMeet Server] listening on http://localhost:${PORT}`);
+httpServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`[DocMeet Server] listening on http://0.0.0.0:${PORT}`);
 });

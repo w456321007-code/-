@@ -6,8 +6,12 @@ import { DatabaseSync } from 'node:sqlite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const DATA_DIR = path.resolve(__dirname, '../data');
-export const UPLOADS_DIR = path.resolve(__dirname, '../uploads');
+export const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, '../data');
+export const UPLOADS_DIR = process.env.UPLOADS_DIR
+  ? path.resolve(process.env.UPLOADS_DIR)
+  : path.resolve(__dirname, '../uploads');
 export const DOCS_DIR = path.join(UPLOADS_DIR, 'documents');
 export const RECORDINGS_DIR = path.join(UPLOADS_DIR, 'recordings');
 
