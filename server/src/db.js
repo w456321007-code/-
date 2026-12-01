@@ -351,6 +351,28 @@ export function deleteAnnotation(roomCode, annotationId) {
   );
 }
 
+export function updateAnnotationData(roomCode, annotationId, patch = {}) {
+  const existing = db
+    .prepare('SELECT * FROM annotations WHERE room_code = ? AND id = ?')
+    .get(roomCode, annotationId);
+  if (!existing) return null;
+  let current = {};
+  try {
+    current = JSON.parse(existing.data);
+  } catch {
+    current = {};
+  }
+  const merged = { ...current, ...patch };
+  db.prepare(`UPDATE annotations SET data = ? WHERE room_code = ? AND id = ?`).run(
+    JSON.stringify(merged),
+    roomCode,
+    annotationId,
+  );
+  return formatAnnotation(
+    db.prepare('SELECT * FROM annotations WHERE id = ?').get(annotationId),
+  );
+}
+
 export function clearPageAnnotations(roomCode, documentId, page) {
   db.prepare(
     `DELETE FROM annotations WHERE room_code = ? AND document_id = ? AND page = ?`,

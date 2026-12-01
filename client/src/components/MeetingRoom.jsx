@@ -202,6 +202,12 @@ export default function MeetingRoom({ session, onLeave }) {
       setAnnotations((prev) => [...prev, ann]);
     });
 
+    s.on('annotation:updated', (updated) => {
+      setAnnotations((prev) =>
+        prev.map((a) => (a.id === updated.id ? updated : a)),
+      );
+    });
+
     s.on('annotation:deleted', ({ annotationId }) => {
       setAnnotations((prev) => prev.filter((a) => a.id !== annotationId));
     });

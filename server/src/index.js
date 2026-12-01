@@ -42,6 +42,7 @@ import {
   listTranscripts,
   logParticipantJoin,
   saveSummary,
+  updateAnnotationData,
   updateRoomActiveDocument,
   updateRoomHostSyncOnly,
   updateRoomNotes,
@@ -831,6 +832,20 @@ io.on('connection', (socket) => {
       authorName: name,
     });
     io.to(roomCode).emit('annotation:added', saved);
+  });
+
+  socket.on('annotation:move', ({ annotationId, x, y }) => {
+    if (!annotationId) return;
+    const clampedX = Math.min(1, Math.max(0, Number(x)));
+    const clampedY = Math.min(1, Math.max(0, Number(y)));
+    if (Number.isNaN(clampedX) || Number.isNaN(clampedY)) return;
+    const updated = updateAnnotationData(roomCode, annotationId, {
+      x: Number(clampedX.toFixed(4)),
+      y: Number(clampedY.toFixed(4)),
+    });
+    if (updated) {
+      io.to(roomCode).emit('annotation:updated', updated);
+    }
   });
 
   socket.on('annotation:delete', ({ annotationId }) => {

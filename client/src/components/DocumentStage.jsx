@@ -229,6 +229,7 @@ export default function DocumentStage({
   const [laserTrails, setLaserTrails] = useState({}); // { [key]: { label, documentId, page, points: [{x,y,t}], active } }
   const [pendingPin, setPendingPin] = useState(null); // { x, y }
   const [pinText, setPinText] = useState('');
+  const [draggingPin, setDraggingPin] = useState(null); // { id, x, y }
 
   const fileInputRef = useRef(null);
   const pdfDocRef = useRef(null);
@@ -236,6 +237,7 @@ export default function DocumentStage({
   const viewportRef = useRef(null);
   const frameRef = useRef(null);
   const eraserMenuRef = useRef(null);
+  const pinDragRef = useRef(null);
   const lastCursorEmitRef = useRef(0);
   const lastLaserEmitRef = useRef(0);
   const isLaserDownRef = useRef(false);
@@ -1744,45 +1746,112 @@ export default function DocumentStage({
             <div className="pin-layer">
               {pageAnnotations
                 .filter((a) => a.type === 'pin')
-                .map((pin) => (
-                  <div
-                    key={pin.id}
-                    className="pin-marker"
-                    style={{
-                      left: `${(pin.data?.x || 0) * 100}%`,
-                      top: `${(pin.data?.y || 0) * 100}%`,
-                    }}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onPointerUp={(e) => e.stopPropagation()}
-                  >
-                    <div className="pin-bubble">
-                      <div>
-                        <strong>
-                          [{pin.authorDepartment}] {pin.authorName}
-                        </strong>
-                        <span>{pin.data?.text}</span>
+                .map((pin) => {
+                  const isDragging = draggingPin?.id === pin.id;
+                  const pinX = isDragging ? draggingPin.x : (pin.data?.x || 0);
+                  const pinY = isDragging ? draggingPin.y : (pin.data?.y || 0);
+                  return (
+                    <div
+                      key={pin.id}
+                      className={`pin-marker ${isDragging ? 'dragging' : ''}`}
+                      style={{
+                        left: `${pinX * 100}%`,
+                        top: `${pinY * 100}%`,
+                      }}
+                      title="按住拖曳可調整評論位置"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        if (e.target?.closest?.('button')) return;
+                        const pt = getNormalizedPoint(e);
+                        if (!pt) return;
+                        e.currentTarget.setPointerCapture?.(e.pointerId);
+                        pinDragRef.current = {
+                          id: pin.id,
+                          pointerId: e.pointerId,
+                          offsetX: (pin.data?.x || 0) - pt.x,
+                          offsetY: (pin.data?.y || 0) - pt.y,
+                          moved: false,
+                          x: pin.data?.x || 0,
+                          y: pin.data?.y || 0,
+                        };
+                        setDraggingPin({
+                          id: pin.id,
+                          x: pin.data?.x || 0,
+                          y: pin.data?.y || 0,
+                        });
+                      }}
+                      onPointerMove={(e) => {
+                        if (
+                          !pinDragRef.current ||
+                          pinDragRef.current.id !== pin.id ||
+                          pinDragRef.current.pointerId !== e.pointerId
+                        ) {
+                          return;
+                        }
+                        e.stopPropagation();
+                        const pt = getNormalizedPoint(e);
+                        if (!pt) return;
+                        const nx = Math.min(0.98, Math.max(0.01, pt.x + pinDragRef.current.offsetX));
+                        const ny = Math.min(0.99, Math.max(0.04, pt.y + pinDragRef.current.offsetY));
+                        pinDragRef.current.x = nx;
+                        pinDragRef.current.y = ny;
+                        pinDragRef.current.moved = true;
+                        setDraggingPin({ id: pin.id, x: nx, y: ny });
+                      }}
+                      onPointerUp={(e) => {
+                        if (
+                          !pinDragRef.current ||
+                          pinDragRef.current.id !== pin.id
+                        ) {
+                          return;
+                        }
+                        e.stopPropagation();
+                        const finalDrag = pinDragRef.current;
+                        pinDragRef.current = null;
+                        setDraggingPin(null);
+                        if (finalDrag.moved) {
+                          socket?.emit('annotation:move', {
+                            annotationId: pin.id,
+                            x: Number(finalDrag.x.toFixed(4)),
+                            y: Number(finalDrag.y.toFixed(4)),
+                          });
+                        }
+                      }}
+                      onPointerCancel={() => {
+                        pinDragRef.current = null;
+                        setDraggingPin(null);
+                      }}
+                    >
+                      <div className="pin-bubble">
+                        <div>
+                          <strong>
+                            [{pin.authorDepartment}] {pin.authorName}
+                          </strong>
+                          <span>{pin.data?.text}</span>
+                        </div>
+                        {pin.authorDepartment === me.department &&
+                          pin.authorName === me.name && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon"
+                              style={{ width: 22, height: 22 }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                socket?.emit('annotation:delete', {
+                                  annotationId: pin.id,
+                                });
+                              }}
+                              title="刪除評論"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                       </div>
-                      {pin.authorDepartment === me.department &&
-                        pin.authorName === me.name && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-icon"
-                            style={{ width: 22, height: 22 }}
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              socket?.emit('annotation:delete', {
-                                annotationId: pin.id,
-                              });
-                            }}
-                            title="刪除評論"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        )}
+                      <span className="pin-anchor-dot" aria-hidden="true" />
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
               {pendingPin && (
                 <div

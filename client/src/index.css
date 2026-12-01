@@ -973,23 +973,46 @@ button {
 }
 .pin-marker {
   position: absolute;
-  transform: translate(-50%, -100%);
+  transform: translate(0, -100%);
   pointer-events: auto;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
+}
+.pin-marker.dragging {
+  cursor: grabbing;
+  z-index: 25;
+}
+.pin-marker.dragging .pin-bubble {
+  box-shadow: var(--shadow-lg);
+  border-color: var(--accent);
+}
+.pin-anchor-dot {
+  position: absolute;
+  left: -4px;
+  bottom: -4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--amber);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 .pin-bubble {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 5px 9px;
   border-radius: 12px 12px 12px 2px;
   background: #fffbeb;
   border: 1.5px solid var(--amber);
   color: var(--ink-primary);
   font-size: 12px;
   line-height: 1.35;
-  max-width: 220px;
+  max-width: 240px;
   box-shadow: var(--shadow-sm);
+  user-select: none;
+  -webkit-user-select: none;
 }
 .pin-bubble strong {
   color: var(--amber);
