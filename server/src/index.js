@@ -839,7 +839,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Live laser / pointer cursor on document
+  // Live pointer cursor on document
   socket.on('cursor:move', ({ documentId, page, x, y, active }) => {
     socket.to(roomCode).emit('cursor:moved', {
       socketId: socket.id,
@@ -851,6 +851,22 @@ io.on('connection', (socket) => {
       x,
       y,
       active: active !== false,
+    });
+  });
+
+  // Real-time laser pointer trail sync (ephemeral, fades out automatically)
+  socket.on('laser:move', ({ documentId, page, x, y, active }) => {
+    socket.to(roomCode).emit('laser:moved', {
+      socketId: socket.id,
+      department,
+      name,
+      color,
+      documentId,
+      page,
+      x,
+      y,
+      active: active !== false,
+      ts: Date.now(),
     });
   });
 
@@ -924,6 +940,10 @@ io.on('connection', (socket) => {
     broadcastParticipants(roomCode);
     socket.to(roomCode).emit('peer:left', { socketId: socket.id });
     socket.to(roomCode).emit('cursor:moved', {
+      socketId: socket.id,
+      active: false,
+    });
+    socket.to(roomCode).emit('laser:moved', {
       socketId: socket.id,
       active: false,
     });

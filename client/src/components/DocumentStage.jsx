@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   Eraser,
   Eye,
   FilePlus2,
@@ -215,12 +217,15 @@ export default function DocumentStage({
   const [pdfLoading, setPdfLoading] = useState(false);
 
   // Annotation state
-  const [tool, setTool] = useState('pointer'); // 'pointer' | 'pen' | 'highlight' | 'eraser-precision' | 'eraser-stroke' | 'pin'
+  const [tool, setTool] = useState('pointer'); // 'pointer' | 'laser' | 'pen' | 'highlight' | 'eraser-precision' | 'eraser-stroke' | 'pin'
+  const [eraserMode, setEraserMode] = useState('eraser-precision');
+  const [eraserMenuOpen, setEraserMenuOpen] = useState(false);
   const [color, setColor] = useState(STROKE_COLORS[0]);
   const [eraserSizePx, setEraserSizePx] = useState(18);
   const [eraserCursor, setEraserCursor] = useState(null); // { x, y }
   const [draftPoints, setDraftPoints] = useState(null);
   const [precisionPreview, setPrecisionPreview] = useState(null); // { hiddenIds: Set, previewStrokes: [] }
+  const [laserTrails, setLaserTrails] = useState({}); // { [key]: { label, documentId, page, points: [{x,y,t}], active } }
   const [pendingPin, setPendingPin] = useState(null); // { x, y }
   const [pinText, setPinText] = useState('');
 
@@ -229,7 +234,10 @@ export default function DocumentStage({
   const pdfCanvasRef = useRef(null);
   const viewportRef = useRef(null);
   const frameRef = useRef(null);
+  const eraserMenuRef = useRef(null);
   const lastCursorEmitRef = useRef(0);
+  const lastLaserEmitRef = useRef(0);
+  const isLaserDownRef = useRef(false);
   const zoomRef = useRef(zoom);
   const pinchStateRef = useRef(null);
   const isPinchingRef = useRef(false);
@@ -241,6 +249,77 @@ export default function DocumentStage({
   useEffect(() => {
     zoomRef.current = zoom;
   }, [zoom]);
+
+  // Close eraser dropdown on outside click
+  useEffect(() => {
+    if (!eraserMenuOpen) return;
+    const onDocDown = (e) => {
+      if (eraserMenuRef.current && !eraserMenuRef.current.contains(e.target)) {
+        setEraserMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDocDown);
+    return () => document.removeEventListener('pointerdown', onDocDown);
+  }, [eraserMenuOpen]);
+
+  // Listen for remote laser pointer trails
+  useEffect(() => {
+    if (!socket) return;
+    const onLaserMoved = (payload) => {
+      const key = payload.socketId;
+      if (!key) return;
+      const now = Date.now();
+      setLaserTrails((prev) => {
+        const existing = prev[key];
+        if (!payload.active) {
+          if (!existing) return prev;
+          return { ...prev, [key]: { ...existing, active: false } };
+        }
+        const samePage =
+          existing &&
+          existing.documentId === payload.documentId &&
+          Number(existing.page) === Number(payload.page);
+        const basePts = samePage ? existing.points.slice(-45) : [];
+        return {
+          ...prev,
+          [key]: {
+            label: `[${payload.department}] ${payload.name}`,
+            documentId: payload.documentId,
+            page: Number(payload.page || 1),
+            active: true,
+            tip: { x: payload.x, y: payload.y },
+            points: [...basePts, { x: payload.x, y: payload.y, t: now }],
+          },
+        };
+      });
+    };
+    socket.on('laser:moved', onLaserMoved);
+    return () => socket.off('laser:moved', onLaserMoved);
+  }, [socket]);
+
+  // Smoothly fade out laser trails older than 1.1 seconds
+  const hasLaserTrails = Object.keys(laserTrails).length > 0;
+  useEffect(() => {
+    if (!hasLaserTrails) return;
+    const timer = window.setInterval(() => {
+      const cutoff = Date.now() - 1100;
+      setLaserTrails((prev) => {
+        let changed = false;
+        const next = {};
+        for (const [k, entry] of Object.entries(prev)) {
+          const fresh = entry.points.filter((p) => p.t >= cutoff);
+          if (fresh.length !== entry.points.length) changed = true;
+          if (fresh.length > 0 || entry.active) {
+            next[k] = fresh.length === entry.points.length ? entry : { ...entry, points: fresh };
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 55);
+    return () => clearInterval(timer);
+  }, [hasLaserTrails]);
 
   const activeDoc = useMemo(
     () => documents.find((d) => d.id === activeDocumentId) || documents[0] || null,
@@ -673,6 +752,32 @@ export default function DocumentStage({
       return;
     }
 
+    if (tool === 'laser') {
+      activeTouchPointerIdRef.current = e.pointerId;
+      isLaserDownRef.current = true;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      const now = Date.now();
+      setLaserTrails((prev) => ({
+        ...prev,
+        __local__: {
+          label: `[${me.department}] ${me.name}`,
+          documentId: activeDoc.id,
+          page: displayedPage,
+          active: true,
+          tip: pt,
+          points: [{ x: pt.x, y: pt.y, t: now }],
+        },
+      }));
+      socket?.emit('laser:move', {
+        documentId: activeDoc.id,
+        page: displayedPage,
+        x: pt.x,
+        y: pt.y,
+        active: true,
+      });
+      return;
+    }
+
     if (tool === 'pin') {
       setPendingPin(pt);
       setPinText('');
@@ -728,6 +833,41 @@ export default function DocumentStage({
 
     if (tool === 'eraser-precision' || tool === 'eraser-stroke') {
       setEraserCursor(pt);
+    }
+
+    if (tool === 'laser') {
+      const now = Date.now();
+      const drawingTrail = isLaserDownRef.current;
+      setLaserTrails((prev) => {
+        const existing = prev.__local__;
+        const samePage =
+          existing &&
+          existing.documentId === activeDoc.id &&
+          Number(existing.page) === Number(displayedPage);
+        const basePts = samePage ? existing.points.slice(-45) : [];
+        return {
+          ...prev,
+          __local__: {
+            label: `[${me.department}] ${me.name}`,
+            documentId: activeDoc.id,
+            page: displayedPage,
+            active: true,
+            tip: pt,
+            points: drawingTrail ? [...basePts, { x: pt.x, y: pt.y, t: now }] : basePts,
+          },
+        };
+      });
+      if (now - lastLaserEmitRef.current > 32) {
+        lastLaserEmitRef.current = now;
+        socket?.emit('laser:move', {
+          documentId: activeDoc.id,
+          page: displayedPage,
+          x: pt.x,
+          y: pt.y,
+          active: true,
+        });
+      }
+      return;
     }
 
     // Throttle remote cursor broadcast
@@ -786,6 +926,20 @@ export default function DocumentStage({
 
     if (!activeDoc) return;
 
+    if (isLaserDownRef.current) {
+      isLaserDownRef.current = false;
+      setLaserTrails((prev) => {
+        if (!prev.__local__) return prev;
+        return { ...prev, __local__: { ...prev.__local__, active: false } };
+      });
+      socket?.emit('laser:move', {
+        documentId: activeDoc.id,
+        page: displayedPage,
+        active: false,
+      });
+      return;
+    }
+
     if (draftPoints) {
       if (draftPoints.length >= 2) {
         socket?.emit('annotation:add', {
@@ -825,8 +979,18 @@ export default function DocumentStage({
 
   const handlePointerLeave = () => {
     mousePanRef.current = null;
+    isLaserDownRef.current = false;
     setEraserCursor(null);
+    setLaserTrails((prev) => {
+      if (!prev.__local__) return prev;
+      return { ...prev, __local__: { ...prev.__local__, active: false } };
+    });
     if (activeDoc) {
+      socket?.emit('laser:move', {
+        documentId: activeDoc.id,
+        page: displayedPage,
+        active: false,
+      });
       socket?.emit('cursor:move', {
         documentId: activeDoc.id,
         page: displayedPage,
@@ -939,17 +1103,36 @@ export default function DocumentStage({
               <>
                 <div className="segmented">
                   <button
+                    id="btn-tool-move"
                     type="button"
                     className={tool === 'pointer' ? 'active' : ''}
-                    onClick={() => setTool('pointer')}
-                    title="單指拖曳移動文件＋雷射游標同步"
+                    onClick={() => {
+                      setTool('pointer');
+                      setEraserMenuOpen(false);
+                    }}
+                    title="單指／滑鼠拖曳移動放大後的文件"
                   >
-                    <Hand size={14} /> 移動／指標
+                    <Hand size={14} /> 移動
+                  </button>
+                  <button
+                    id="btn-tool-laser"
+                    type="button"
+                    className={tool === 'laser' ? 'active' : ''}
+                    onClick={() => {
+                      setTool('laser');
+                      setEraserMenuOpen(false);
+                    }}
+                    title="雷射筆：拖曳畫出即時同步的紅色雷射光點與自動淡出軌跡"
+                  >
+                    <Crosshair size={14} /> 雷射筆
                   </button>
                   <button
                     type="button"
                     className={tool === 'pen' ? 'active' : ''}
-                    onClick={() => setTool('pen')}
+                    onClick={() => {
+                      setTool('pen');
+                      setEraserMenuOpen(false);
+                    }}
                     title="畫筆標註（兩指可隨時縮放與移動）"
                   >
                     <Pen size={14} /> 畫筆
@@ -957,33 +1140,115 @@ export default function DocumentStage({
                   <button
                     type="button"
                     className={tool === 'highlight' ? 'active' : ''}
-                    onClick={() => setTool('highlight')}
+                    onClick={() => {
+                      setTool('highlight');
+                      setEraserMenuOpen(false);
+                    }}
                     title="螢光筆重點"
                   >
                     <Highlighter size={14} /> 螢光筆
                   </button>
-                  <button
-                    id="btn-tool-eraser-precision"
-                    type="button"
-                    className={tool === 'eraser-precision' ? 'active' : ''}
-                    onClick={() => setTool('eraser-precision')}
-                    title="精準擦子：只擦掉碰到的部分筆跡"
-                  >
-                    <Eraser size={14} /> 精準擦子
-                  </button>
-                  <button
-                    id="btn-tool-eraser-stroke"
-                    type="button"
-                    className={tool === 'eraser-stroke' ? 'active' : ''}
-                    onClick={() => setTool('eraser-stroke')}
-                    title="筆畫擦子：碰到即整筆刪除"
-                  >
-                    <MousePointer2 size={14} /> 筆畫擦子
-                  </button>
+
+                  {/* Eraser Dropdown */}
+                  <div ref={eraserMenuRef} className="tool-dropdown-wrap">
+                    <button
+                      id="btn-tool-eraser-dropdown"
+                      type="button"
+                      className={
+                        tool === 'eraser-precision' || tool === 'eraser-stroke' ? 'active' : ''
+                      }
+                      onClick={() => {
+                        if (tool !== 'eraser-precision' && tool !== 'eraser-stroke') {
+                          setTool(eraserMode);
+                          setEraserMenuOpen(true);
+                        } else {
+                          setEraserMenuOpen((v) => !v);
+                        }
+                      }}
+                      title="切換精準擦子或筆畫擦子"
+                    >
+                      <Eraser size={14} />
+                      {eraserMode === 'eraser-stroke' ? '筆畫擦子' : '精準擦子'}
+                      <ChevronDown size={13} />
+                    </button>
+
+                    {eraserMenuOpen && (
+                      <div className="tool-dropdown-menu" role="menu">
+                        <button
+                          id="btn-tool-eraser-precision"
+                          type="button"
+                          role="menuitem"
+                          className={`tool-dropdown-item ${
+                            tool === 'eraser-precision' ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            setEraserMode('eraser-precision');
+                            setTool('eraser-precision');
+                            setEraserMenuOpen(false);
+                          }}
+                        >
+                          <strong>
+                            <Eraser size={13} /> 精準擦子
+                          </strong>
+                          <small>只擦除碰到的局部筆跡，其餘段落保留</small>
+                        </button>
+
+                        <div className="tool-dropdown-sizes">
+                          <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>精準擦子粗細</span>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            {[
+                              { label: '小', px: 10 },
+                              { label: '中', px: 18 },
+                              { label: '大', px: 30 },
+                            ].map((sz) => (
+                              <button
+                                key={sz.px}
+                                type="button"
+                                className={`btn btn-sm ${
+                                  eraserSizePx === sz.px ? 'btn-soft' : ''
+                                }`}
+                                style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                                onClick={() => {
+                                  setEraserSizePx(sz.px);
+                                  setEraserMode('eraser-precision');
+                                  setTool('eraser-precision');
+                                }}
+                              >
+                                {sz.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <button
+                          id="btn-tool-eraser-stroke"
+                          type="button"
+                          role="menuitem"
+                          className={`tool-dropdown-item ${
+                            tool === 'eraser-stroke' ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            setEraserMode('eraser-stroke');
+                            setTool('eraser-stroke');
+                            setEraserMenuOpen(false);
+                          }}
+                        >
+                          <strong>
+                            <MousePointer2 size={13} /> 筆畫擦子
+                          </strong>
+                          <small>滑過線條即整筆快速刪除</small>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     className={tool === 'pin' ? 'active' : ''}
-                    onClick={() => setTool('pin')}
+                    onClick={() => {
+                      setTool('pin');
+                      setEraserMenuOpen(false);
+                    }}
                     title="點擊文件釘選討論評論"
                   >
                     <MapPin size={14} /> 釘選評論
@@ -1001,26 +1266,6 @@ export default function DocumentStage({
                         onClick={() => setColor(c)}
                         aria-label={`選擇顏色 ${c}`}
                       />
-                    ))}
-                  </div>
-                )}
-
-                {tool === 'eraser-precision' && (
-                  <div className="segmented" title="精準擦子粗細">
-                    {[
-                      { label: '小', px: 10 },
-                      { label: '中', px: 18 },
-                      { label: '大', px: 30 },
-                    ].map((sz) => (
-                      <button
-                        key={sz.px}
-                        type="button"
-                        className={eraserSizePx === sz.px ? 'active' : ''}
-                        onClick={() => setEraserSizePx(sz.px)}
-                        style={{ padding: '4px 8px', fontSize: 11.5 }}
-                      >
-                        {sz.label}
-                      </button>
                     ))}
                   </div>
                 )}
@@ -1288,7 +1533,7 @@ export default function DocumentStage({
               cursor:
                 tool === 'pen' || tool === 'highlight'
                   ? 'crosshair'
-                  : tool === 'eraser-precision' || tool === 'eraser-stroke'
+                  : tool === 'laser' || tool === 'eraser-precision' || tool === 'eraser-stroke'
                     ? 'none'
                     : tool === 'pin'
                       ? 'cell'
@@ -1383,7 +1628,70 @@ export default function DocumentStage({
                   vectorEffect="non-scaling-stroke"
                 />
               )}
+
+              {/* Glowing Fading Laser Trails */}
+              {Object.entries(laserTrails)
+                .filter(
+                  ([, tr]) =>
+                    tr.documentId === activeDoc.id &&
+                    Number(tr.page) === Number(displayedPage) &&
+                    tr.points.length >= 2,
+                )
+                .map(([key, tr]) => {
+                  const pts = tr.points
+                    .map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`)
+                    .join(' ');
+                  return (
+                    <g key={`laser-${key}`}>
+                      <polyline
+                        points={pts}
+                        fill="none"
+                        stroke="#ef4444"
+                        strokeWidth={9}
+                        strokeOpacity={0.32}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <polyline
+                        points={pts}
+                        fill="none"
+                        stroke="#ef4444"
+                        strokeWidth={3.5}
+                        strokeOpacity={0.95}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    </g>
+                  );
+                })}
             </svg>
+
+            {/* Glowing Active Laser Pointer Tips */}
+            {Object.entries(laserTrails)
+              .filter(
+                ([, tr]) =>
+                  tr.active &&
+                  tr.tip &&
+                  tr.documentId === activeDoc.id &&
+                  Number(tr.page) === Number(displayedPage),
+              )
+              .map(([key, tr]) => (
+                <div
+                  key={`laser-tip-${key}`}
+                  className="laser-tip"
+                  style={{
+                    left: `${tr.tip.x * 100}%`,
+                    top: `${tr.tip.y * 100}%`,
+                  }}
+                >
+                  <div className="laser-tip-dot" />
+                  {key !== '__local__' && (
+                    <div className="laser-tip-label">{tr.label}</div>
+                  )}
+                </div>
+              ))}
 
             {(tool === 'eraser-precision' || tool === 'eraser-stroke') && eraserCursor && (
               <div
