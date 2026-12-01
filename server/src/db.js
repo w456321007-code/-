@@ -192,7 +192,7 @@ export function deleteRoomCascade(roomCode) {
   db.prepare('DELETE FROM rooms WHERE code = ?').run(roomCode);
 
   for (const row of [...docs, ...recs]) {
-    if (row?.file_path) {
+    if (row?.file_path && !/^https?:\/\//i.test(row.file_path)) {
       try {
         fs.unlinkSync(row.file_path);
       } catch {
@@ -328,7 +328,16 @@ export function getDocumentById(id) {
 export function listDocuments(roomCode) {
   return db
     .prepare(
-      `SELECT id, room_code, original_name, mime_type, size, uploaded_by_department, uploaded_by_name, created_at
+      `SELECT
+         id,
+         room_code,
+         original_name,
+         mime_type,
+         size,
+         CASE WHEN mime_type LIKE 'embed/%' THEN file_path ELSE NULL END AS embed_url,
+         uploaded_by_department,
+         uploaded_by_name,
+         created_at
        FROM documents
        WHERE room_code = ?
        ORDER BY created_at DESC`,
@@ -382,8 +391,8 @@ export function deleteDocumentCascade(roomCode, documentId) {
     updateRoomActiveDocument(roomCode, nextActiveDocumentId, nextPage);
   }
 
-  // Delete physical file from disk
-  if (doc.file_path) {
+  // Delete physical file from disk (skip cloud embed URLs)
+  if (doc.file_path && !/^https?:\/\//i.test(doc.file_path)) {
     try {
       fs.unlinkSync(doc.file_path);
     } catch {

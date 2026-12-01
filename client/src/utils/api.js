@@ -271,6 +271,18 @@ export async function deleteDocumentFile(code, token, documentId) {
   return parseJsonResponse(res);
 }
 
+export async function addCloudEmbedDocument(code, token, { url, title }) {
+  const res = await fetch(`/api/rooms/${encodeURIComponent(code)}/documents/link`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ url, title }),
+  });
+  return parseJsonResponse(res);
+}
+
 export async function uploadRecordingBlob(code, token, blob, filename, durationSec) {
   const form = new FormData();
   form.append('audio', blob, filename);

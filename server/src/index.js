@@ -554,6 +554,124 @@ app.post(
   },
 );
 
+function parseCloudEmbedUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname;
+
+  // Google Docs / Sheets / Slides
+  if (host === 'docs.google.com') {
+    const docMatch = pathname.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+    if (docMatch) {
+      return {
+        embedUrl: `https://docs.google.com/document/d/${docMatch[1]}/edit`,
+        mimeType: 'embed/google-doc',
+        defaultTitle: 'Google 文件共編',
+      };
+    }
+    const sheetMatch = pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (sheetMatch) {
+      const hash = parsed.hash && /^#gid=\d+$/.test(parsed.hash) ? parsed.hash : '';
+      return {
+        embedUrl: `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/edit${hash}`,
+        mimeType: 'embed/google-sheet',
+        defaultTitle: 'Google 試算表共編',
+      };
+    }
+    const slideMatch = pathname.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/);
+    if (slideMatch) {
+      const hash = parsed.hash && /^#slide=[\w.-]+$/.test(parsed.hash) ? parsed.hash : '';
+      return {
+        embedUrl: `https://docs.google.com/presentation/d/${slideMatch[1]}/edit${hash}`,
+        mimeType: 'embed/google-slide',
+        defaultTitle: 'Google 簡報共編',
+      };
+    }
+  }
+
+  // Google Drive file preview
+  if (host === 'drive.google.com') {
+    const fileMatch = pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    const idParam = parsed.searchParams.get('id');
+    const fileId = fileMatch?.[1] || (idParam && /^[a-zA-Z0-9_-]+$/.test(idParam) ? idParam : '');
+    if (fileId) {
+      return {
+        embedUrl: `https://drive.google.com/file/d/${fileId}/preview`,
+        mimeType: 'embed/google-drive',
+        defaultTitle: 'Google 雲端文件',
+      };
+    }
+  }
+
+  // Microsoft 365 / OneDrive / SharePoint
+  if (
+    host === 'onedrive.live.com' ||
+    host === '1drv.ms' ||
+    host === 'office.live.com' ||
+    host === 'view.officeapps.live.com' ||
+    host.endsWith('.sharepoint.com')
+  ) {
+    return {
+      embedUrl: parsed.toString(),
+      mimeType: 'embed/ms-office',
+      defaultTitle: 'Microsoft 365 線上共編',
+    };
+  }
+
+  return null;
+}
+
+app.post('/api/rooms/:code/documents/link', requireRoomAuth, (req, res) => {
+  const code = req.session.roomCode;
+  const rawUrl = String(req.body?.url || '').trim();
+  const customTitle = String(req.body?.title || '').trim();
+
+  const parsed = parseCloudEmbedUrl(rawUrl);
+  if (!parsed) {
+    return res.status(400).json({
+      error:
+        '請貼上有效的 https:// 共用連結（支援 Google 文件、Google 試算表、Google 簡報、Google 雲端硬碟或 Microsoft 365／OneDrive）。',
+    });
+  }
+
+  const doc = addDocument({
+    id: crypto.randomUUID(),
+    roomCode: code,
+    originalName: customTitle || parsed.defaultTitle,
+    mimeType: parsed.mimeType,
+    filePath: parsed.embedUrl,
+    size: 0,
+    uploadedByDepartment: req.session.department,
+    uploadedByName: req.session.name,
+  });
+  updateRoomActiveDocument(code, doc.id, 1);
+
+  const payload = {
+    id: doc.id,
+    room_code: doc.room_code,
+    original_name: doc.original_name,
+    mime_type: doc.mime_type,
+    size: doc.size,
+    embed_url: doc.file_path,
+    uploaded_by_department: doc.uploaded_by_department,
+    uploaded_by_name: doc.uploaded_by_name,
+    created_at: doc.created_at,
+  };
+  io.to(code).emit('document:added', {
+    document: payload,
+    activeDocumentId: doc.id,
+    currentPage: 1,
+  });
+
+  return res.status(201).json({ document: payload });
+});
+
 app.delete('/api/rooms/:code/documents/:id', requireRoomAuth, (req, res) => {
   const code = req.session.roomCode;
   const doc = getDocumentById(req.params.id);
@@ -594,6 +712,9 @@ app.get('/api/files/documents/:id', requireRoomAuth, (req, res) => {
   const doc = getDocumentById(req.params.id);
   if (!doc || doc.room_code !== req.session.roomCode) {
     return res.status(404).json({ error: '找不到該文件。' });
+  }
+  if (doc.mime_type?.startsWith('embed/')) {
+    return res.status(400).json({ error: '此為雲端共編連結，請於線上檢視器開啟。' });
   }
   const absPath = path.resolve(doc.file_path);
   if (!fs.existsSync(absPath)) {

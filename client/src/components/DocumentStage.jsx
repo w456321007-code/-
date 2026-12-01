@@ -6,9 +6,12 @@ import {
   ChevronRight,
   Crosshair,
   Eraser,
+  ExternalLink,
   Eye,
   FilePlus2,
+  FileSpreadsheet,
   FileText,
+  Globe,
   Hand,
   Highlighter,
   Link2,
@@ -20,6 +23,7 @@ import {
   MousePointer2,
   NotebookPen,
   Pen,
+  Presentation,
   RotateCcw,
   RotateCw,
   Sparkles,
@@ -31,13 +35,47 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { deleteDocumentFile, documentFileUrl, uploadDocumentFile } from '../utils/api.js';
+import {
+  addCloudEmbedDocument,
+  deleteDocumentFile,
+  documentFileUrl,
+  uploadDocumentFile,
+} from '../utils/api.js';
 import {
   sliceStrokeByEraserPath,
   strokeHitByEraserSegment,
 } from '../utils/eraserGeometry.js';
+import CloudEmbedViewer from './CloudEmbedViewer.jsx';
 
 const ExcelViewer = lazy(() => import('./ExcelViewer.jsx'));
+
+function detectCloudLinkPreview(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return null;
+    const host = u.hostname.toLowerCase();
+    if (host === 'docs.google.com') {
+      if (u.pathname.includes('/document/d/')) return { label: '偵測到：Google 文件（Word 共編）', color: '#2563eb' };
+      if (u.pathname.includes('/spreadsheets/d/')) return { label: '偵測到：Google 試算表（Excel 共編）', color: '#15803d' };
+      if (u.pathname.includes('/presentation/d/')) return { label: '偵測到：Google 簡報（PPT 共編）', color: '#b45309' };
+    }
+    if (host === 'drive.google.com') return { label: '偵測到：Google 雲端硬碟檔案', color: '#0f5c5c' };
+    if (
+      host === 'onedrive.live.com' ||
+      host === '1drv.ms' ||
+      host === 'office.live.com' ||
+      host === 'view.officeapps.live.com' ||
+      host.endsWith('.sharepoint.com')
+    ) {
+      return { label: '偵測到：Microsoft 365／OneDrive 共編', color: '#0369a1' };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 let pdfjsLibPromise = null;
 async function loadPdfJs() {
@@ -230,6 +268,10 @@ export default function DocumentStage({
   const [pinchScale, setPinchScale] = useState(1);
   const [uploading, setUploading] = useState(false);
   const [deletingDocId, setDeletingDocId] = useState(null);
+  const [embedModalOpen, setEmbedModalOpen] = useState(false);
+  const [embedUrl, setEmbedUrl] = useState('');
+  const [embedTitle, setEmbedTitle] = useState('');
+  const [addingEmbed, setAddingEmbed] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
 
   // Annotation state
@@ -348,8 +390,10 @@ export default function DocumentStage({
   const canBroadcastSync = !hostSyncOnly || isHost;
   const canAnnotate = isHost || !annotationsLocked;
   const isPdf = activeDoc?.mime_type === 'application/pdf';
+  const isCloudEmbed = Boolean(activeDoc?.mime_type?.startsWith('embed/'));
   const isSpreadsheet = Boolean(
     activeDoc &&
+      !isCloudEmbed &&
       ([
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         'application/vnd.ms-excel',
@@ -535,6 +579,30 @@ export default function DocumentStage({
       onToast?.(err.message || '刪除文件失敗', 'error');
     } finally {
       setDeletingDocId(null);
+    }
+  };
+
+  const handleAddCloudEmbed = async (e) => {
+    e.preventDefault();
+    if (!embedUrl.trim() || addingEmbed) return;
+    setAddingEmbed(true);
+    try {
+      const res = await addCloudEmbedDocument(room.code, token, {
+        url: embedUrl.trim(),
+        title: embedTitle.trim(),
+      });
+      setStageMode('document');
+      setEmbedModalOpen(false);
+      setEmbedUrl('');
+      setEmbedTitle('');
+      onToast?.(
+        `已嵌入「${res?.document?.original_name || '雲端共編文件'}」並同步至全房`,
+        'success',
+      );
+    } catch (err) {
+      onToast?.(err.message || '無法新增雲端共編連結', 'error');
+    } finally {
+      setAddingEmbed(false);
     }
   };
 
@@ -1287,7 +1355,17 @@ export default function DocumentStage({
               <Upload size={14} /> {uploading ? '上傳／轉檔中...' : '上傳文件'}
             </button>
 
-            {activeDoc && !isSpreadsheet && (
+            <button
+              id="btn-add-cloud-embed"
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setEmbedModalOpen(true)}
+              title="嵌入 Google 文件／試算表／簡報或 Microsoft 365 連結進行線上多人即時編輯"
+            >
+              <Globe size={14} /> 雲端共編
+            </button>
+
+            {activeDoc && !isSpreadsheet && !isCloudEmbed && (
               <>
                 {canAnnotate ? (
                   <>
@@ -1496,7 +1574,7 @@ export default function DocumentStage({
               </>
             )}
 
-            {activeDoc && isHost && (
+            {activeDoc && isHost && !isCloudEmbed && (
               <button
                 id="btn-toggle-annotations-lock"
                 type="button"
@@ -1558,6 +1636,7 @@ export default function DocumentStage({
           <div className="doc-pills">
             {documents.map((doc) => {
               const deletable = canDeleteDocument(doc);
+              const docIsEmbed = doc.mime_type?.startsWith('embed/');
               return (
                 <div
                   key={doc.id}
@@ -1567,9 +1646,13 @@ export default function DocumentStage({
                     type="button"
                     className="doc-pill-main"
                     onClick={() => selectDocument(doc.id)}
-                    title={`${doc.original_name}（由 [${doc.uploaded_by_department}] ${doc.uploaded_by_name} 上傳）`}
+                    title={`${doc.original_name}（由 [${doc.uploaded_by_department}] ${doc.uploaded_by_name} ${docIsEmbed ? '嵌入共編' : '上傳'}）`}
                   >
-                    <FileText size={13} style={{ flexShrink: 0 }} />
+                    {docIsEmbed ? (
+                      <Globe size={13} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+                    ) : (
+                      <FileText size={13} style={{ flexShrink: 0 }} />
+                    )}
                     <span>{doc.original_name}</span>
                   </button>
                   {deletable && (
@@ -1664,7 +1747,7 @@ export default function DocumentStage({
               )
             )}
 
-            {!isSpreadsheet && (
+            {!isSpreadsheet && !isCloudEmbed && (
               <>
                 <button
                   id="btn-rotate-left"
@@ -1694,25 +1777,29 @@ export default function DocumentStage({
               </>
             )}
 
-            <button
-              type="button"
-              className="btn btn-sm btn-icon"
-              onClick={() => setZoom((z) => Math.max(50, z - 20))}
-              aria-label="縮小"
-            >
-              <ZoomOut size={14} />
-            </button>
-            <span style={{ fontSize: 12, fontFamily: 'var(--font-mono)', minWidth: 42, textAlign: 'center' }}>
-              {Math.round(zoom * pinchScale)}%
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm btn-icon"
-              onClick={() => setZoom((z) => Math.min(300, z + 20))}
-              aria-label="放大"
-            >
-              <ZoomIn size={14} />
-            </button>
+            {!isCloudEmbed && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  onClick={() => setZoom((z) => Math.max(50, z - 20))}
+                  aria-label="縮小"
+                >
+                  <ZoomOut size={14} />
+                </button>
+                <span style={{ fontSize: 12, fontFamily: 'var(--font-mono)', minWidth: 42, textAlign: 'center' }}>
+                  {Math.round(zoom * pinchScale)}%
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  onClick={() => setZoom((z) => Math.min(300, z + 20))}
+                  aria-label="放大"
+                >
+                  <ZoomIn size={14} />
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1749,9 +1836,9 @@ export default function DocumentStage({
             <div className="empty-doc-icon">
               <FilePlus2 size={26} />
             </div>
-            <h2>上傳文件，開始同步討論</h2>
+            <h2>上傳文件或嵌入雲端共編，開始同步討論</h2>
             <p>
-              支援上傳 PDF、Word（.docx）、PowerPoint（.pptx）、Excel（.xlsx／.csv）與圖片檔。Word／PPT 將自動轉為高畫質 PDF 供同步標註與雷射筆討論，Excel 則以原生多工作表表格呈現並支援同步聚焦儲存格。
+              支援上傳 PDF、Word、PowerPoint、Excel 與圖片檔；也可以直接嵌入 <strong>Google 文件／試算表／簡報</strong> 或 Microsoft 365 連結，讓全房在會議室裡直接多人即時編輯！
             </p>
             <div className="empty-doc-actions">
               <button
@@ -1761,6 +1848,13 @@ export default function DocumentStage({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload size={15} /> 上傳 PDF／Office／圖片
+              </button>
+              <button
+                type="button"
+                className="btn btn-soft"
+                onClick={() => setEmbedModalOpen(true)}
+              >
+                <Globe size={15} /> 嵌入 Google 共編
               </button>
               <button
                 id="btn-load-sample-doc"
@@ -1773,6 +1867,8 @@ export default function DocumentStage({
               </button>
             </div>
           </div>
+        ) : isCloudEmbed ? (
+          <CloudEmbedViewer doc={activeDoc} />
         ) : isSpreadsheet ? (
           <Suspense
             fallback={
@@ -2178,6 +2274,158 @@ export default function DocumentStage({
           </div>
         )}
       </div>
+
+      {/* Cloud Co-Editing Embed Modal (Google Docs / Sheets / Slides / MS 365) */}
+      {embedModalOpen && (
+        <div className="modal-backdrop" onClick={() => setEmbedModalOpen(false)}>
+          <div
+            className="modal-card"
+            style={{ maxWidth: 520 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Globe size={17} color="var(--accent)" />
+                嵌入 Google／雲端 Office 多人共編
+              </h2>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost btn-icon"
+                onClick={() => setEmbedModalOpen(false)}
+                aria-label="關閉"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddCloudEmbed}>
+              <div className="modal-body">
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 6 }}>
+                    快速建立空白共編檔案（新分頁開啟後按「共用」貼回下方）
+                  </div>
+                  <div className="cloud-quick-links">
+                    <a
+                      className="cloud-quick-link"
+                      href="https://docs.new"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <FileText size={18} color="#2563eb" />
+                      <span>開新 Word</span>
+                      <small>
+                        docs.new <ExternalLink size={9} />
+                      </small>
+                    </a>
+                    <a
+                      className="cloud-quick-link"
+                      href="https://sheets.new"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <FileSpreadsheet size={18} color="#15803d" />
+                      <span>開新 Excel</span>
+                      <small>
+                        sheets.new <ExternalLink size={9} />
+                      </small>
+                    </a>
+                    <a
+                      className="cloud-quick-link"
+                      href="https://slides.new"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <Presentation size={18} color="#b45309" />
+                      <span>開新 PPT</span>
+                      <small>
+                        slides.new <ExternalLink size={9} />
+                      </small>
+                    </a>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="input-cloud-embed-url">共用連結（Google 文件／試算表／簡報／OneDrive）</label>
+                  <input
+                    id="input-cloud-embed-url"
+                    className="input"
+                    type="url"
+                    required
+                    autoFocus
+                    placeholder="https://docs.google.com/spreadsheets/d/..."
+                    value={embedUrl}
+                    onChange={(e) => setEmbedUrl(e.target.value)}
+                  />
+                  {(() => {
+                    const detected = detectCloudLinkPreview(embedUrl);
+                    if (!detected) return null;
+                    return (
+                      <div
+                        style={{
+                          marginTop: 6,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          color: detected.color,
+                        }}
+                      >
+                        ✓ {detected.label}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="field">
+                  <label htmlFor="input-cloud-embed-title">文件顯示名稱（選填）</label>
+                  <input
+                    id="input-cloud-embed-title"
+                    className="input"
+                    placeholder="例如：Q4 工程進度表、規格書定稿（留空會自動帶入）"
+                    value={embedTitle}
+                    onChange={(e) => setEmbedTitle(e.target.value)}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    color: 'var(--ink-secondary)',
+                    background: 'var(--bg-subtle)',
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                  }}
+                >
+                  <strong>多人即時編輯小提醒：</strong>
+                  <br />
+                  1. 在 Google 雲端硬碟可直接打開 <code>.docx</code>、<code>.xlsx</code>、<code>.pptx</code> 或新建 Google 文件。
+                  <br />
+                  2. 點右上角「共用」→ 改為「<strong>知道連結的使用者 → 編輯者</strong>」→ 複製連結貼到上方。
+                  <br />
+                  3. 貼上後全房會立即同步切換到該編輯畫面，改完內容會直接存在雲端硬碟，不怕遺失！
+                </div>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setEmbedModalOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  id="btn-submit-cloud-embed"
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={addingEmbed || !embedUrl.trim()}
+                >
+                  <Globe size={14} /> {addingEmbed ? '同步嵌入中...' : '嵌入並同步至全房'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
