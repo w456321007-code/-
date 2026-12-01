@@ -1,14 +1,16 @@
 const SESSION_KEY = 'docmeet_active_session_v1';
-const AI_CONFIG_KEY = 'docmeet_ai_config_v2';
+const AI_CONFIG_KEY = 'docmeet_ai_config_v3';
+const PREV_AI_CONFIG_KEY = 'docmeet_ai_config_v2';
 const LEGACY_AI_CONFIG_KEY = 'docmeet_ai_config_v1';
 
 export const SUMMARY_MODELS = {
-  builtin: [{ id: 'builtin', label: '內建智慧規則整理（免 API Key）' }],
   gemini: [
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（快速高 CP 值）' },
-    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro（深度推理整理）' },
-    { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash（預設・旗艦高速整理）' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite（極速低成本）' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen（進階深度整理）' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（相容舊版）' },
   ],
+  builtin: [{ id: 'builtin', label: '內建智慧規則整理（免 API Key）' }],
   openai: [
     { id: 'gpt-4o-mini', label: 'GPT-4o mini（快速高 CP 值）' },
     { id: 'gpt-4o', label: 'GPT-4o（高精準摘要）' },
@@ -29,8 +31,10 @@ export const SUMMARY_MODELS = {
 
 export const TRANSCRIBE_MODELS = {
   gemini: [
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（音檔直轉繁中）' },
-    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro（高精準音檔轉錄）' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash（預設・音檔直轉繁中）' },
+    { id: 'gemini-3.5-transcribe', label: 'Gemini 3.5 Transcribe（語音專用轉錄）' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite（極速低成本）' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（相容舊版）' },
   ],
   openai: [
     { id: 'whisper-1', label: 'Whisper-1（經典多語轉錄＋時間戳）' },
@@ -45,8 +49,8 @@ export const TRANSCRIBE_MODELS = {
 };
 
 export const PROVIDER_LABELS = {
-  builtin: '內建智慧整理',
   gemini: 'Google Gemini',
+  builtin: '內建智慧整理',
   openai: 'OpenAI',
   claude: 'Anthropic Claude',
   groq: 'Groq',
@@ -55,10 +59,10 @@ export const PROVIDER_LABELS = {
 
 export function defaultAiConfig() {
   return {
-    summaryProvider: 'builtin',
-    summaryModel: 'builtin',
+    summaryProvider: 'gemini',
+    summaryModel: 'gemini-3.8-flash',
     transcribeProvider: 'gemini',
-    transcribeModel: 'gemini-2.5-flash',
+    transcribeModel: 'gemini-3.8-flash',
     keys: {
       gemini: '',
       openai: '',
@@ -103,17 +107,20 @@ export function loadAiConfig() {
         keys: { ...base.keys, ...(parsed.keys || {}) },
       };
     }
-    // Migrate legacy v1 config cleanly
+    const prevRaw = sessionStorage.getItem(PREV_AI_CONFIG_KEY);
+    if (prevRaw) {
+      const prev = JSON.parse(prevRaw);
+      return {
+        ...base,
+        keys: { ...base.keys, ...(prev.keys || {}) },
+        customBaseUrl: prev.customBaseUrl || '',
+      };
+    }
     const legacyRaw = sessionStorage.getItem(LEGACY_AI_CONFIG_KEY);
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw);
-      const sp = legacy.provider || 'builtin';
       return {
         ...base,
-        summaryProvider: sp,
-        summaryModel: SUMMARY_MODELS[sp]?.[0]?.id || 'builtin',
-        transcribeProvider: sp === 'openai' ? 'openai' : 'gemini',
-        transcribeModel: sp === 'openai' ? 'whisper-1' : 'gemini-2.5-flash',
         keys: {
           ...base.keys,
           gemini: legacy.geminiKey || '',
@@ -225,6 +232,21 @@ export async function summarizeMeeting(
   { provider, model, apiKey, baseUrl },
 ) {
   const res = await fetch(`/api/rooms/${encodeURIComponent(code)}/summarize`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ provider, model, apiKey, baseUrl }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function testAiConnectionApi(
+  token,
+  { provider, model, apiKey, baseUrl },
+) {
+  const res = await fetch('/api/ai/test', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

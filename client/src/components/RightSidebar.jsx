@@ -83,10 +83,10 @@ export default function RightSidebar({
     });
   }, [transcripts, searchQuery, tagFilter]);
 
-  const summaryProvider = aiConfig.summaryProvider || 'builtin';
-  const summaryModel = aiConfig.summaryModel || '';
+  const summaryProvider = aiConfig.summaryProvider || 'gemini';
+  const summaryModel = aiConfig.summaryModel || 'gemini-3.8-flash';
   const transcribeProvider = aiConfig.transcribeProvider || 'gemini';
-  const transcribeModel = aiConfig.transcribeModel || '';
+  const transcribeModel = aiConfig.transcribeModel || 'gemini-3.8-flash';
 
   const providerName =
     summaryProvider === 'builtin'
@@ -126,6 +126,9 @@ export default function RightSidebar({
       onToast?.('已完成逐字稿重點整理並同步至全房！', 'success');
     } catch (err) {
       onToast?.(err.message || '重點整理失敗', 'error');
+      if (String(err.message || '').includes('API Key')) {
+        onOpenAiSettings();
+      }
     } finally {
       setSummarizing(false);
     }

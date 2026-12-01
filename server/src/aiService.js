@@ -202,7 +202,7 @@ async function organizeWithGemini({ room, transcripts, notes, participants, apiK
   if (!key) {
     throw new Error('尚未設定 Gemini API Key，請於「AI 設定」填入或於伺服器環境變數設定。');
   }
-  const resolvedModel = (model || 'gemini-2.5-flash').trim();
+  const resolvedModel = (model || 'gemini-3.8-flash').trim();
   const prompt = buildMeetingPrompt({ room, transcripts, notes, participants });
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -518,7 +518,7 @@ export async function transcribeRecordingFile({
     const key = apiKey || process.env.GEMINI_API_KEY;
     if (!key) throw new Error('請在「AI 設定」中填入 Gemini API Key 才能使用 Gemini 轉錄錄音檔。');
 
-    const resolvedModel = (model || 'gemini-2.5-flash').trim();
+    const resolvedModel = (model || 'gemini-3.8-flash').trim();
     const base64Audio = audioBuffer.toString('base64');
     const safeMime = (mimeType || 'audio/mp4').split(';')[0].trim();
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -566,6 +566,139 @@ export async function transcribeRecordingFile({
   }
 
   throw new Error(`不支援的轉錄引擎：${resolvedProvider}`);
+}
+
+export async function testAiConnection({ provider = 'gemini', model, apiKey, baseUrl }) {
+  const startedAt = Date.now();
+
+  if (provider === 'builtin') {
+    return {
+      ok: true,
+      provider: 'builtin',
+      model: '內建智慧規則整理',
+      latencyMs: Date.now() - startedAt,
+      reply: '內建引擎無須外部 API Key，隨時可用。',
+    };
+  }
+
+  if (provider === 'gemini') {
+    const key = apiKey || process.env.GEMINI_API_KEY;
+    if (!key) throw new Error('尚未填入 Gemini API Key，且伺服器環境變數也未設定 GEMINI_API_KEY。');
+    const resolvedModel = (model || 'gemini-3.8-flash').trim();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      resolvedModel,
+    )}:generateContent?key=${encodeURIComponent(key)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: '請只回覆兩個字：OK' }] }],
+        generationConfig: { maxOutputTokens: 16, temperature: 0 },
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini (${resolvedModel}) 連線失敗 (${res.status})：${errText.slice(0, 240)}`);
+    }
+    const json = await res.json();
+    const reply = (json?.candidates?.[0]?.content?.parts?.[0]?.text || 'OK').trim();
+    return {
+      ok: true,
+      provider: 'gemini',
+      model: resolvedModel,
+      latencyMs: Date.now() - startedAt,
+      reply,
+    };
+  }
+
+  if (provider === 'claude') {
+    const key = apiKey || process.env.ANTHROPIC_API_KEY;
+    if (!key) throw new Error('尚未填入 Anthropic Claude API Key，且伺服器未設定 ANTHROPIC_API_KEY。');
+    const resolvedModel = (model || 'claude-sonnet-4-5').trim();
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: resolvedModel,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: '請只回覆 OK' }],
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Claude (${resolvedModel}) 連線失敗 (${res.status})：${errText.slice(0, 240)}`);
+    }
+    const json = await res.json();
+    const reply = (json?.content?.find((c) => c.type === 'text')?.text || 'OK').trim();
+    return {
+      ok: true,
+      provider: 'claude',
+      model: resolvedModel,
+      latencyMs: Date.now() - startedAt,
+      reply,
+    };
+  }
+
+  // OpenAI / Groq / Custom OpenAI-compatible
+  const targetMap = {
+    openai: {
+      base: 'https://api.openai.com/v1',
+      key: apiKey || process.env.OPENAI_API_KEY,
+      model: (model || 'gpt-4o-mini').trim(),
+      label: 'OpenAI',
+      requireKey: true,
+    },
+    groq: {
+      base: 'https://api.groq.com/openai/v1',
+      key: apiKey || process.env.GROQ_API_KEY,
+      model: (model || 'llama-3.3-70b-versatile').trim(),
+      label: 'Groq',
+      requireKey: true,
+    },
+    custom: {
+      base: (baseUrl || process.env.CUSTOM_AI_BASE_URL || '').trim(),
+      key: apiKey || process.env.CUSTOM_AI_API_KEY || '',
+      model: (model || process.env.CUSTOM_AI_MODEL || '').trim(),
+      label: '自訂端點',
+      requireKey: false,
+    },
+  };
+  const cfg = targetMap[provider];
+  if (!cfg) throw new Error(`不支援的供應商：${provider}`);
+  if (!cfg.base) throw new Error('請填入自訂端點 Base URL。');
+  if (!cfg.model) throw new Error('請填入要測試的模型名稱。');
+  if (cfg.requireKey && !cfg.key) throw new Error(`尚未填入 ${cfg.label} API Key。`);
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfg.key) headers.Authorization = `Bearer ${cfg.key}`;
+
+  const res = await fetch(`${cfg.base.replace(/\/+$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: 16,
+      temperature: 0,
+      messages: [{ role: 'user', content: 'Reply OK' }],
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`${cfg.label} (${cfg.model}) 連線失敗 (${res.status})：${errText.slice(0, 240)}`);
+  }
+  const json = await res.json();
+  const reply = (json?.choices?.[0]?.message?.content || 'OK').trim();
+  return {
+    ok: true,
+    provider,
+    model: cfg.model,
+    latencyMs: Date.now() - startedAt,
+    reply,
+  };
 }
 
 export function buildFullExportMarkdown({ room, participants, summary, notes, transcripts }) {

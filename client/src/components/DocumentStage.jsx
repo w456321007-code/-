@@ -13,6 +13,8 @@ import {
   Link2Off,
   Lock,
   MapPin,
+  Maximize2,
+  Minimize2,
   MousePointer2,
   NotebookPen,
   Pen,
@@ -186,6 +188,16 @@ export default function DocumentStage({
 }) {
   const [stageMode, setStageMode] = useState('document'); // 'document' | 'notes'
   const [notesPreview, setNotesPreview] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [isFullscreen]);
 
   // Document viewer state
   const [followSync, setFollowSync] = useState(true);
@@ -552,7 +564,7 @@ export default function DocumentStage({
   };
 
   return (
-    <>
+    <div className={`doc-stage-root ${isFullscreen ? 'fullscreen' : ''}`}>
       <div className="stage-toolbar">
         <div className="toolbar-group">
           <div className="segmented" role="tablist">
@@ -672,6 +684,17 @@ export default function DocumentStage({
                 </button>
               </>
             )}
+
+            <button
+              id="btn-toggle-fullscreen"
+              type="button"
+              className={`btn btn-sm ${isFullscreen ? 'btn-primary' : ''}`}
+              onClick={() => setIsFullscreen((v) => !v)}
+              title={isFullscreen ? '退出全螢幕（或按 Esc）' : '全螢幕檢視與繪畫標註文件'}
+            >
+              {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              {isFullscreen ? '退出全螢幕' : '全螢幕編輯'}
+            </button>
           </div>
         ) : (
           <div className="toolbar-group">
@@ -688,6 +711,15 @@ export default function DocumentStage({
               onClick={() => setNotesPreview((v) => !v)}
             >
               <Eye size={14} /> {notesPreview ? '回到編輯模式' : 'Markdown 預覽'}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${isFullscreen ? 'btn-primary' : ''}`}
+              onClick={() => setIsFullscreen((v) => !v)}
+              title={isFullscreen ? '退出全螢幕（或按 Esc）' : '全螢幕編輯共筆'}
+            >
+              {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              {isFullscreen ? '退出全螢幕' : '全螢幕'}
             </button>
           </div>
         )}
@@ -1077,6 +1109,6 @@ export default function DocumentStage({
           </div>
         )}
       </div>
-    </>
+    </div>
   );
 }

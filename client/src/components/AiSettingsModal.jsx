@@ -1,9 +1,19 @@
 import { useState } from 'react';
-import { FileAudio, Globe, KeyRound, Sparkles, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileAudio,
+  Globe,
+  KeyRound,
+  PlugZap,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import {
   PROVIDER_LABELS,
   SUMMARY_MODELS,
   TRANSCRIBE_MODELS,
+  testAiConnectionApi,
 } from '../utils/api.js';
 
 const KEY_PLACEHOLDERS = {
@@ -14,14 +24,14 @@ const KEY_PLACEHOLDERS = {
   custom: '選填（若本機 Ollama 可留空）',
 };
 
-export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose }) {
-  const [summaryProvider, setSummaryProvider] = useState(config.summaryProvider || 'builtin');
-  const [summaryModel, setSummaryModel] = useState(config.summaryModel || 'builtin');
+export default function AiSettingsModal({ token, config, serverEnvKeys, onSave, onClose }) {
+  const [summaryProvider, setSummaryProvider] = useState(config.summaryProvider || 'gemini');
+  const [summaryModel, setSummaryModel] = useState(config.summaryModel || 'gemini-3.8-flash');
   const [transcribeProvider, setTranscribeProvider] = useState(
     config.transcribeProvider || 'gemini',
   );
   const [transcribeModel, setTranscribeModel] = useState(
-    config.transcribeModel || 'gemini-2.5-flash',
+    config.transcribeModel || 'gemini-3.8-flash',
   );
   const [keys, setKeys] = useState({
     gemini: config.keys?.gemini || '',
@@ -32,23 +42,28 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
   });
   const [customBaseUrl, setCustomBaseUrl] = useState(config.customBaseUrl || '');
 
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null); // { ok, message }
+
   const handleSummaryProviderChange = (nextProvider) => {
     setSummaryProvider(nextProvider);
     const first = SUMMARY_MODELS[nextProvider]?.[0]?.id || '';
     setSummaryModel(first);
+    setTestResult(null);
   };
 
   const handleTranscribeProviderChange = (nextProvider) => {
     setTranscribeProvider(nextProvider);
     const first = TRANSCRIBE_MODELS[nextProvider]?.[0]?.id || '';
     setTranscribeModel(first);
+    setTestResult(null);
   };
 
   const updateKey = (providerId, val) => {
     setKeys((prev) => ({ ...prev, [providerId]: val }));
+    setTestResult(null);
   };
 
-  // Show API key fields only for providers currently selected (deduplicated)
   const neededKeyProviders = Array.from(
     new Set([summaryProvider, transcribeProvider].filter((p) => p && p !== 'builtin')),
   );
@@ -62,6 +77,32 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
   const transcribeIsCustomModel =
     transcribeProvider === 'custom' ||
     (transcribePresets.length > 0 && !transcribePresets.some((m) => m.id === transcribeModel));
+
+  const handleTestConnection = async () => {
+    setTesting(true);
+    setTestResult(null);
+    const targetProvider = summaryProvider;
+    const targetModel = summaryModel.trim() || summaryPresets[0]?.id || '';
+    try {
+      const res = await testAiConnectionApi(token, {
+        provider: targetProvider,
+        model: targetModel,
+        apiKey: (keys[targetProvider] || '').trim(),
+        baseUrl: targetProvider === 'custom' ? customBaseUrl.trim() : '',
+      });
+      setTestResult({
+        ok: true,
+        message: `連線成功！模型 ${res.model} 正常回應（耗時 ${res.latencyMs} ms）`,
+      });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err.message || '連線失敗，請檢查 API Key 或模型名稱。',
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const handleSave = (e) => {
     e.preventDefault();
@@ -108,8 +149,8 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
                     value={summaryProvider}
                     onChange={(e) => handleSummaryProviderChange(e.target.value)}
                   >
+                    <option value="gemini">Google Gemini（預設）</option>
                     <option value="builtin">內建智慧規則（免費免 Key）</option>
-                    <option value="gemini">Google Gemini</option>
                     <option value="openai">OpenAI</option>
                     <option value="claude">Anthropic Claude</option>
                     <option value="groq">Groq（Llama / GPT-OSS）</option>
@@ -126,6 +167,7 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
                         className="select"
                         value={summaryIsCustomModel ? '__custom__' : summaryModel}
                         onChange={(e) => {
+                          setTestResult(null);
                           if (e.target.value === '__custom__') {
                             setSummaryModel('');
                           } else {
@@ -159,7 +201,7 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
                   <input
                     id="input-summary-custom-model"
                     className="input"
-                    placeholder="輸入完整模型 ID，例如 gemini-2.5-pro 或 gpt-4.1"
+                    placeholder="輸入完整模型 ID，例如 gemini-3.8-flash 或 gpt-4.1"
                     value={summaryModel}
                     onChange={(e) => setSummaryModel(e.target.value)}
                   />
@@ -181,7 +223,7 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
                     value={transcribeProvider}
                     onChange={(e) => handleTranscribeProviderChange(e.target.value)}
                   >
-                    <option value="gemini">Google Gemini（音檔直轉）</option>
+                    <option value="gemini">Google Gemini（預設・音檔直轉）</option>
                     <option value="openai">OpenAI Whisper / GPT-4o</option>
                     <option value="groq">Groq Whisper（超快免費額度）</option>
                     <option value="custom">自訂 Whisper 相容端點</option>
@@ -228,7 +270,7 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
                   <input
                     id="input-stt-custom-model"
                     className="input"
-                    placeholder="例如 whisper-large-v3-turbo"
+                    placeholder="例如 gemini-3.5-transcribe"
                     value={transcribeModel}
                     onChange={(e) => setTranscribeModel(e.target.value)}
                   />
@@ -276,18 +318,55 @@ export default function AiSettingsModal({ config, serverEnvKeys, onSave, onClose
               </div>
             ))}
 
+            {/* Test Result Banner */}
+            {testResult && (
+              <div
+                role="status"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  fontSize: 13,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  background: testResult.ok ? 'var(--success-soft)' : 'var(--danger-soft)',
+                  border: `1px solid ${testResult.ok ? 'var(--accent-border)' : '#f2c0be'}`,
+                  color: testResult.ok ? 'var(--accent)' : 'var(--danger)',
+                }}
+              >
+                {testResult.ok ? (
+                  <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                ) : (
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                )}
+                <span style={{ wordBreak: 'break-word' }}>{testResult.message}</span>
+              </div>
+            )}
+
             <p className="helper-note">
-              可同時在 Render 後台設定多組環境變數（<code>GEMINI_API_KEY</code>、<code>OPENAI_API_KEY</code>、<code>ANTHROPIC_API_KEY</code>、<code>GROQ_API_KEY</code>），或於此處暫存至瀏覽器分頁，隨時自由混搭不同模型（例如：Groq Whisper 轉逐字稿＋Claude／Gemini Pro 寫會議摘要）。
+              可先點「測試 AI 連線」確認 API Key 與模型是否暢通。若尚未申請金鑰，可將重點整理切回「內建智慧規則（免費免 Key）」立即可用。
             </p>
           </div>
 
-          <div className="modal-footer">
-            <button type="button" className="btn" onClick={onClose}>
-              取消
+          <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
+            <button
+              id="btn-test-ai-connection"
+              type="button"
+              className="btn btn-soft"
+              disabled={testing}
+              onClick={handleTestConnection}
+            >
+              <PlugZap size={15} />
+              {testing ? '測試連線中...' : '測試 AI 連線'}
             </button>
-            <button id="btn-save-ai-config" type="submit" className="btn btn-primary">
-              套用模型設定
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn" onClick={onClose}>
+                取消
+              </button>
+              <button id="btn-save-ai-config" type="submit" className="btn btn-primary">
+                套用模型設定
+              </button>
+            </div>
           </div>
         </form>
       </div>

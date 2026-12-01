@@ -52,6 +52,7 @@ import {
 import {
   buildFullExportMarkdown,
   organizeMeeting,
+  testAiConnection,
   transcribeRecordingFile,
 } from './aiService.js';
 
@@ -589,6 +590,16 @@ app.post('/api/rooms/:code/summarize', requireRoomAuth, async (req, res) => {
     return res.json({ summary: saved });
   } catch (err) {
     return res.status(400).json({ error: err.message || '會議重點整理失敗。' });
+  }
+});
+
+app.post('/api/ai/test', requireRoomAuth, async (req, res) => {
+  try {
+    const { provider = 'gemini', model, apiKey, baseUrl } = req.body || {};
+    const result = await testAiConnection({ provider, model, apiKey, baseUrl });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message || 'AI 連線測試失敗。' });
   }
 });
 

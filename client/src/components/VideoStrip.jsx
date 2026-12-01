@@ -5,19 +5,27 @@ function MediaTile({ participant, stream, isLocal }) {
   const videoRef = useRef(null);
   const audioRef = useRef(null);
 
-  const hasVideo = Boolean(
-    stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
-  );
+  const videoTracks = stream
+    ? stream.getVideoTracks().filter((t) => t.readyState === 'live')
+    : [];
+  const hasVideo = videoTracks.length > 0 && (isLocal ? true : participant.camOn !== false);
 
   useEffect(() => {
-    if (videoRef.current && stream && hasVideo) {
-      videoRef.current.srcObject = stream;
+    const el = videoRef.current;
+    if (!el) return;
+    if (stream && hasVideo) {
+      el.srcObject = stream;
+      el.play?.().catch(() => {});
+    } else {
+      el.srcObject = null;
     }
   }, [stream, hasVideo]);
 
   useEffect(() => {
-    if (!isLocal && audioRef.current && stream) {
-      audioRef.current.srcObject = stream;
+    const el = audioRef.current;
+    if (!isLocal && el && stream) {
+      el.srcObject = stream;
+      el.play?.().catch(() => {});
     }
   }, [stream, isLocal]);
 
@@ -30,7 +38,8 @@ function MediaTile({ participant, stream, isLocal }) {
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isLocal}
+          muted
+          onLoadedMetadata={(e) => e.currentTarget.play?.().catch(() => {})}
         />
       ) : (
         <div

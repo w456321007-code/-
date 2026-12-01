@@ -90,6 +90,7 @@ export default function MeetingRoom({ session, onLeave }) {
     socket,
     roomCode: room.code,
     token,
+    participants,
     onToast: pushToast,
   });
 
@@ -551,6 +552,7 @@ export default function MeetingRoom({ session, onLeave }) {
 
       {showAiModal && (
         <AiSettingsModal
+          token={token}
           config={aiConfig}
           serverEnvKeys={serverEnvKeys}
           onSave={handleSaveAiConfig}
