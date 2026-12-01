@@ -395,15 +395,17 @@ app.get('/api/files/documents/:id', requireRoomAuth, (req, res) => {
   if (!doc || doc.room_code !== req.session.roomCode) {
     return res.status(404).json({ error: '找不到該文件。' });
   }
-  if (!fs.existsSync(doc.file_path)) {
+  const absPath = path.resolve(doc.file_path);
+  if (!fs.existsSync(absPath)) {
     return res.status(404).json({ error: '文件實體檔案已遺失。' });
   }
-  res.setHeader('Content-Type', doc.mime_type);
+  const cleanMime = (doc.mime_type || 'application/octet-stream').split(';')[0].trim();
+  res.setHeader('Content-Type', cleanMime);
   res.setHeader(
     'Content-Disposition',
     `inline; filename*=UTF-8''${encodeURIComponent(doc.original_name)}`,
   );
-  return fs.createReadStream(doc.file_path).pipe(res);
+  return res.sendFile(absPath);
 });
 
 app.post(
@@ -424,12 +426,13 @@ app.post(
     const code = req.session.roomCode;
     const durationSec = Number(req.body.durationSec || 0);
     const originalName =
-      decodeOriginalName(req.file.originalname) || `會議錄音-${Date.now()}.webm`;
+      decodeOriginalName(req.file.originalname) || `會議錄音-${Date.now()}.mp4`;
+    const cleanMime = (req.file.mimetype || 'audio/mp4').split(';')[0].trim();
     const rec = addRecording({
       id: crypto.randomUUID(),
       roomCode: code,
       originalName,
-      mimeType: req.file.mimetype || 'audio/webm',
+      mimeType: cleanMime,
       filePath: req.file.path,
       durationSec,
       recordedByDepartment: req.session.department,
@@ -456,15 +459,29 @@ app.get('/api/files/recordings/:id', requireRoomAuth, (req, res) => {
   if (!rec || rec.room_code !== req.session.roomCode) {
     return res.status(404).json({ error: '找不到該錄音檔。' });
   }
-  if (!fs.existsSync(rec.file_path)) {
+  const absPath = path.resolve(rec.file_path);
+  if (!fs.existsSync(absPath)) {
     return res.status(404).json({ error: '錄音實體檔案已遺失。' });
   }
-  res.setHeader('Content-Type', rec.mime_type || 'audio/webm');
+  const ext = path.extname(absPath).toLowerCase();
+  const fallbackMime =
+    ext === '.mp4' || ext === '.m4a'
+      ? 'audio/mp4'
+      : ext === '.ogg'
+        ? 'audio/ogg'
+        : ext === '.mp3'
+          ? 'audio/mpeg'
+          : ext === '.wav'
+            ? 'audio/wav'
+            : 'audio/webm';
+  const cleanMime = (rec.mime_type || fallbackMime).split(';')[0].trim();
+  res.setHeader('Content-Type', cleanMime);
   res.setHeader(
     'Content-Disposition',
     `inline; filename*=UTF-8''${encodeURIComponent(rec.original_name)}`,
   );
-  return fs.createReadStream(rec.file_path).pipe(res);
+  // res.sendFile automatically supports HTTP Range requests (206 Partial Content) required by Safari <audio>
+  return res.sendFile(absPath);
 });
 
 app.post('/api/rooms/:code/recordings/:recordingId/transcribe', requireRoomAuth, async (req, res) => {
@@ -559,12 +576,25 @@ app.get('/api/rooms/:code/export', requireRoomAuth, (req, res) => {
   return res.send(md);
 });
 
+// Serve PDF.js CMap and standard font assets for Traditional Chinese / CJK PDFs
+const pdfjsPkgDir = path.resolve(__dirname, '../../client/node_modules/pdfjs-dist');
+if (fs.existsSync(path.join(pdfjsPkgDir, 'cmaps'))) {
+  app.use('/pdfjs/cmaps', express.static(path.join(pdfjsPkgDir, 'cmaps')));
+}
+if (fs.existsSync(path.join(pdfjsPkgDir, 'standard_fonts'))) {
+  app.use('/pdfjs/standard_fonts', express.static(path.join(pdfjsPkgDir, 'standard_fonts')));
+}
+
 // Serve built client in production if present
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
 if (fs.existsSync(clientDistDir)) {
   app.use(express.static(clientDistDir));
   app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api/') || req.path.startsWith('/socket.io/')) {
+    if (
+      req.path.startsWith('/api/') ||
+      req.path.startsWith('/socket.io/') ||
+      req.path.startsWith('/pdfjs/')
+    ) {
       return next();
     }
     return res.sendFile(path.join(clientDistDir, 'index.html'));

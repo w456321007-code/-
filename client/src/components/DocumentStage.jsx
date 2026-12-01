@@ -161,38 +161,58 @@ export default function DocumentStage({
   // Load PDF document when activeDoc changes
   useEffect(() => {
     let cancelled = false;
+    let loadingTask = null;
+    const abortCtrl = new AbortController();
+
     if (!activeDoc || !isPdf) {
       pdfDocRef.current = null;
       setNumPages(1);
+      setPdfLoading(false);
       return;
     }
 
     setPdfLoading(true);
     const url = documentFileUrl(activeDoc.id, token);
-    const loadingTask = pdfjsLib.getDocument(url);
 
-    loadingTask.promise
+    fetch(url, { signal: abortCtrl.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => {
+        if (cancelled) return null;
+        loadingTask = pdfjsLib.getDocument({
+          data: new Uint8Array(buf),
+          cMapUrl: '/pdfjs/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/pdfjs/standard_fonts/',
+        });
+        return loadingTask.promise;
+      })
       .then((pdf) => {
-        if (cancelled) return;
+        if (cancelled || !pdf) return;
         pdfDocRef.current = pdf;
         setNumPages(pdf.numPages || 1);
         setPdfLoading(false);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || err?.name === 'AbortError') return;
+        pdfDocRef.current = null;
         setPdfLoading(false);
         onToast?.(`PDF 載入失敗：${err.message}`, 'error');
       });
 
     return () => {
       cancelled = true;
-      loadingTask.destroy?.().catch?.(() => {});
+      abortCtrl.abort();
+      loadingTask?.destroy?.().catch?.(() => {});
     };
   }, [activeDoc, isPdf, token, onToast]);
 
   // Render active PDF page onto canvas
   useEffect(() => {
     let renderTask = null;
+    let cancelled = false;
     const pdf = pdfDocRef.current;
     const canvas = pdfCanvasRef.current;
     if (!isPdf || !pdf || !canvas || pdfLoading) return;
@@ -201,6 +221,7 @@ export default function DocumentStage({
     pdf
       .getPage(safePage)
       .then((page) => {
+        if (cancelled) return null;
         const scale = (1.35 * zoom) / 100;
         const viewport = page.getViewport({ scale });
         const dpr = window.devicePixelRatio || 1;
@@ -210,18 +231,26 @@ export default function DocumentStage({
         canvas.style.height = `${Math.floor(viewport.height)}px`;
 
         const ctx = canvas.getContext('2d');
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        renderTask = page.render({ canvasContext: ctx, viewport });
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        renderTask = page.render({
+          canvasContext: ctx,
+          canvas,
+          viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
+        });
         return renderTask.promise;
       })
-      .catch(() => {
-        // Ignore cancelled render task
+      .catch((err) => {
+        if (!cancelled && err?.name !== 'RenderingCancelledException') {
+          onToast?.(`PDF 頁面渲染失敗：${err.message}`, 'error');
+        }
       });
 
     return () => {
+      cancelled = true;
       renderTask?.cancel?.();
     };
-  }, [isPdf, displayedPage, zoom, pdfLoading, activeDoc?.id]);
+  }, [isPdf, displayedPage, zoom, pdfLoading, activeDoc?.id, onToast]);
 
   const pageAnnotations = useMemo(() => {
     if (!activeDoc) return [];

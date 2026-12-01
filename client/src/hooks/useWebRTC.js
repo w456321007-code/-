@@ -301,28 +301,44 @@ export function useWebRTC({ socket, roomCode, token, onToast }) {
     }
 
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      const dest = ctx.createMediaStreamDestination();
-      audioCtxRef.current = ctx;
-      mixDestRef.current = dest;
-      connectedSourcesRef.current = new Set();
+      const localAudioTracks = localStreamRef.current?.getAudioTracks() || [];
+      const remoteAudioStreams = Array.from(remoteStreamsRef.current.values()).filter(
+        (s) => s.getAudioTracks().length > 0,
+      );
 
-      if (localStreamRef.current) connectStreamToMixer(localStreamRef.current);
-      for (const remote of remoteStreamsRef.current.values()) {
-        connectStreamToMixer(remote);
+      let recordStream;
+      if (remoteAudioStreams.length === 0 && localAudioTracks.length > 0) {
+        // Single-party recording: direct mic audio track avoids Safari WebAudio mixer quirks
+        recordStream = new MediaStream(localAudioTracks);
+      } else {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const dest = ctx.createMediaStreamDestination();
+        audioCtxRef.current = ctx;
+        mixDestRef.current = dest;
+        connectedSourcesRef.current = new Set();
+
+        if (localStreamRef.current) connectStreamToMixer(localStreamRef.current);
+        for (const remote of remoteAudioStreams) {
+          connectStreamToMixer(remote);
+        }
+        recordStream = dest.stream;
       }
 
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/ogg;codecs=opus',
-        'audio/mp4',
-      ];
-      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || '';
-      const recorder = mimeType
-        ? new MediaRecorder(dest.stream, { mimeType })
-        : new MediaRecorder(dest.stream);
+      const isSafari =
+        /^((?!chrome|android).)*safari/i.test(navigator.userAgent || '');
+      const preferredTypes = isSafari
+        ? ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']
+        : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+
+      const selectedMime =
+        preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || '';
+      const recorder = selectedMime
+        ? new MediaRecorder(recordStream, { mimeType: selectedMime })
+        : new MediaRecorder(recordStream);
 
       recordedChunksRef.current = [];
       recorder.ondataavailable = (e) => {
@@ -333,9 +349,15 @@ export function useWebRTC({ socket, roomCode, token, onToast }) {
 
       recorder.onstop = async () => {
         const durationSec = Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000));
-        const finalMime = recorder.mimeType || 'audio/webm';
-        const ext = finalMime.includes('mp4') ? 'm4a' : finalMime.includes('ogg') ? 'ogg' : 'webm';
-        const blob = new Blob(recordedChunksRef.current, { type: finalMime });
+        const rawMime =
+          recorder.mimeType || selectedMime || (isSafari ? 'audio/mp4' : 'audio/webm');
+        const baseMime = rawMime.split(';')[0].trim();
+        const ext = baseMime.includes('mp4')
+          ? 'mp4'
+          : baseMime.includes('ogg')
+            ? 'ogg'
+            : 'webm';
+        const blob = new Blob(recordedChunksRef.current, { type: baseMime });
 
         if (audioCtxRef.current) {
           audioCtxRef.current.close().catch(() => {});
@@ -357,10 +379,17 @@ export function useWebRTC({ socket, roomCode, token, onToast }) {
           } catch (err) {
             onToast?.(`錄音上傳失敗：${err.message}`, 'error');
           }
+        } else {
+          onToast?.('錄音內容為空，請確認麥克風已開啟且有聲音輸入。', 'error');
         }
       };
 
-      recorder.start(1000);
+      // Avoid timeslice chunking for MP4 so Safari writes a single valid MP4 moov header
+      if (selectedMime.includes('mp4') || isSafari) {
+        recorder.start();
+      } else {
+        recorder.start(1000);
+      }
       mediaRecorderRef.current = recorder;
       recordStartRef.current = Date.now();
       setRecordingSeconds(0);
