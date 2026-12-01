@@ -1,0 +1,17 @@
+{
+  "name": "docmeet-online-meeting-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "線上會議系統：密碼進房、單位名稱識別、同步文件討論與標註、WebRTC 語音視訊、錄音與逐字稿重點整理",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently -n server,client -c cyan,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "start": "npm --prefix server run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

@@ -1,0 +1,806 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from 'cors';
+import express from 'express';
+import multer from 'multer';
+import { Server } from 'socket.io';
+import {
+  generateRoomCode,
+  hashPassword,
+  pickParticipantColor,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from './auth.js';
+import {
+  DOCS_DIR,
+  RECORDINGS_DIR,
+  addAnnotation,
+  addDocument,
+  addMessage,
+  addRecording,
+  addTranscript,
+  clearPageAnnotations,
+  createRoom,
+  deleteAnnotation,
+  deleteTranscript,
+  getDocumentById,
+  getLatestSummary,
+  getRecordingById,
+  getRoomByCode,
+  listAnnotations,
+  listDocuments,
+  listMessages,
+  listParticipantsHistory,
+  listRecentRooms,
+  listRecordings,
+  listTranscripts,
+  logParticipantJoin,
+  saveSummary,
+  updateRoomActiveDocument,
+  updateRoomNotes,
+  updateRoomPage,
+  updateTranscript,
+} from './db.js';
+import {
+  buildFullExportMarkdown,
+  organizeMeeting,
+  transcribeRecordingFile,
+} from './aiService.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3001);
+const app = express();
+const httpServer = http.createServer(app);
+const io = new Server(httpServer, {
+  cors: {
+    origin: true,
+    credentials: true,
+  },
+  maxHttpBufferSize: 10e6,
+});
+
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json({ limit: '10mb' }));
+
+// Decode Multer latin1 filename to UTF-8 safely for Traditional Chinese file names
+function decodeOriginalName(rawName = 'file') {
+  try {
+    const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
+    // If decoded has replacement characters, keep original
+    if (decoded.includes('\uFFFD')) return rawName;
+    return decoded;
+  } catch {
+    return rawName;
+  }
+}
+
+const documentStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, DOCS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(decodeOriginalName(file.originalname)) || '';
+    cb(null, `${crypto.randomUUID()}${ext}`);
+  },
+});
+
+const recordingStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, RECORDINGS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(decodeOriginalName(file.originalname)) || '.webm';
+    cb(null, `${crypto.randomUUID()}${ext}`);
+  },
+});
+
+const uploadDocument = multer({
+  storage: documentStorage,
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const allowed = [
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/svg+xml',
+    ];
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('僅支援上傳 PDF 與圖片檔（PNG / JPG / WebP / GIF / SVG）'));
+    }
+  },
+});
+
+const uploadRecording = multer({
+  storage: recordingStorage,
+  limits: { fileSize: 120 * 1024 * 1024 },
+});
+
+// Track live participants per room: Map<roomCode, Map<socketId, ParticipantState>>
+const liveRooms = new Map();
+
+function getRoomParticipants(roomCode) {
+  const map = liveRooms.get(roomCode);
+  if (!map) return [];
+  return Array.from(map.values());
+}
+
+function broadcastParticipants(roomCode) {
+  io.to(roomCode).emit('room:participants', getRoomParticipants(roomCode));
+}
+
+function extractToken(req) {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  if (typeof req.query.token === 'string') {
+    return req.query.token.trim();
+  }
+  return '';
+}
+
+function requireRoomAuth(req, res, next) {
+  const token = extractToken(req);
+  const session = verifySessionToken(token);
+  if (!session) {
+    return res.status(401).json({ error: '驗證已失效，請重新輸入房間密碼進入會議。' });
+  }
+  if (req.params.code && req.params.code.toUpperCase() !== session.roomCode) {
+    return res.status(403).json({ error: '沒有此會議室的存取權限。' });
+  }
+  req.session = session;
+  return next();
+}
+
+function sanitizeRoom(room) {
+  return {
+    code: room.code,
+    title: room.title,
+    hostDepartment: room.host_department,
+    hostName: room.host_name,
+    activeDocumentId: room.active_document_id,
+    currentPage: room.current_page,
+    notes: room.notes,
+    notesUpdatedBy: room.notes_updated_by,
+    notesUpdatedAt: room.notes_updated_at,
+    createdAt: room.created_at,
+  };
+}
+
+// ============================================================
+// REST API
+// ============================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    serverEnvKeys: {
+      gemini: Boolean(process.env.GEMINI_API_KEY),
+      openai: Boolean(process.env.OPENAI_API_KEY),
+    },
+  });
+});
+
+app.get('/api/rooms/recent', (_req, res) => {
+  const recent = listRecentRooms(8).map((r) => ({
+    code: r.code,
+    title: r.title,
+    hostDepartment: r.host_department,
+    hostName: r.host_name,
+    createdAt: r.created_at,
+    onlineCount: getRoomParticipants(r.code).length,
+  }));
+  res.json({ rooms: recent });
+});
+
+app.post('/api/rooms', (req, res) => {
+  const title = String(req.body.title || '').trim() || '線上文件討論會議';
+  const password = String(req.body.password || '').trim();
+  const department = String(req.body.department || '').trim();
+  const name = String(req.body.name || '').trim();
+
+  if (!password || password.length < 4) {
+    return res.status(400).json({ error: '請設定至少 4 碼的房間密碼。' });
+  }
+  if (!department) {
+    return res.status(400).json({ error: '請輸入您的單位（例如：研發部、企劃科）。' });
+  }
+  if (!name) {
+    return res.status(400).json({ error: '請輸入您的名稱。' });
+  }
+
+  let code = generateRoomCode();
+  while (getRoomByCode(code)) {
+    code = generateRoomCode();
+  }
+
+  const defaultNotes = [
+    `# ${title}`,
+    '',
+    '## 會議議程',
+    '- 文件審查與重點確認',
+    '- 各單位意見討論與回饋',
+    '- 決議事項與後續待辦分工',
+    '',
+    '## 討論筆記',
+    '- （與會成員可於此區即時共同編輯）',
+  ].join('\n');
+
+  const room = createRoom({
+    code,
+    title,
+    passwordHash: hashPassword(password),
+    hostDepartment: department,
+    hostName: name,
+    defaultNotes,
+  });
+
+  logParticipantJoin({ roomCode: code, department, name, role: 'host' });
+
+  const participantId = crypto.randomUUID();
+  const color = pickParticipantColor(`${department}:${name}`);
+  const token = signSessionToken({
+    roomCode: code,
+    participantId,
+    department,
+    name,
+    role: 'host',
+    color,
+  });
+
+  return res.status(201).json({
+    token,
+    room: sanitizeRoom(room),
+    me: { participantId, department, name, role: 'host', color },
+  });
+});
+
+app.post('/api/rooms/:code/join', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const password = String(req.body.password || '').trim();
+  const department = String(req.body.department || '').trim();
+  const name = String(req.body.name || '').trim();
+
+  if (!code) {
+    return res.status(400).json({ error: '請輸入會議室代碼。' });
+  }
+  if (!password) {
+    return res.status(400).json({ error: '請輸入房間密碼。' });
+  }
+  if (!department) {
+    return res.status(400).json({ error: '進入房間前請輸入您的單位。' });
+  }
+  if (!name) {
+    return res.status(400).json({ error: '進入房間前請輸入您的名稱。' });
+  }
+
+  const room = getRoomByCode(code);
+  if (!room) {
+    return res.status(404).json({ error: `找不到會議室「${code}」，請確認房間代碼是否正確。` });
+  }
+  if (!verifyPassword(password, room.password_hash)) {
+    return res.status(401).json({ error: '房間密碼不正確，請重新輸入。' });
+  }
+
+  const isHost = room.host_department === department && room.host_name === name;
+  const role = isHost ? 'host' : 'participant';
+  logParticipantJoin({ roomCode: code, department, name, role });
+
+  const participantId = crypto.randomUUID();
+  const color = pickParticipantColor(`${department}:${name}`);
+  const token = signSessionToken({
+    roomCode: code,
+    participantId,
+    department,
+    name,
+    role,
+    color,
+  });
+
+  return res.json({
+    token,
+    room: sanitizeRoom(room),
+    me: { participantId, department, name, role, color },
+  });
+});
+
+app.get('/api/rooms/:code/state', requireRoomAuth, (req, res) => {
+  const code = req.session.roomCode;
+  const room = getRoomByCode(code);
+  if (!room) {
+    return res.status(404).json({ error: '會議室不存在。' });
+  }
+  return res.json({
+    room: sanitizeRoom(room),
+    me: {
+      participantId: req.session.participantId,
+      department: req.session.department,
+      name: req.session.name,
+      role: req.session.role,
+      color: req.session.color,
+    },
+    documents: listDocuments(code),
+    annotations: listAnnotations(code),
+    recordings: listRecordings(code),
+    transcripts: listTranscripts(code),
+    messages: listMessages(code),
+    summary: getLatestSummary(code),
+    participants: getRoomParticipants(code),
+    participantsHistory: listParticipantsHistory(code),
+    serverEnvKeys: {
+      gemini: Boolean(process.env.GEMINI_API_KEY),
+      openai: Boolean(process.env.OPENAI_API_KEY),
+    },
+  });
+});
+
+app.post(
+  '/api/rooms/:code/documents',
+  requireRoomAuth,
+  (req, res, next) => {
+    uploadDocument.single('file')(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ error: err.message || '檔案上傳失敗。' });
+      }
+      return next();
+    });
+  },
+  (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: '請選擇要上傳的 PDF 或圖片檔案。' });
+    }
+    const code = req.session.roomCode;
+    const originalName = decodeOriginalName(req.file.originalname);
+    const doc = addDocument({
+      id: crypto.randomUUID(),
+      roomCode: code,
+      originalName,
+      mimeType: req.file.mimetype,
+      filePath: req.file.path,
+      size: req.file.size,
+      uploadedByDepartment: req.session.department,
+      uploadedByName: req.session.name,
+    });
+    updateRoomActiveDocument(code, doc.id, 1);
+
+    const payload = {
+      id: doc.id,
+      room_code: doc.room_code,
+      original_name: doc.original_name,
+      mime_type: doc.mime_type,
+      size: doc.size,
+      uploaded_by_department: doc.uploaded_by_department,
+      uploaded_by_name: doc.uploaded_by_name,
+      created_at: doc.created_at,
+    };
+    io.to(code).emit('document:added', {
+      document: payload,
+      activeDocumentId: doc.id,
+      currentPage: 1,
+    });
+
+    return res.status(201).json({ document: payload });
+  },
+);
+
+app.get('/api/files/documents/:id', requireRoomAuth, (req, res) => {
+  const doc = getDocumentById(req.params.id);
+  if (!doc || doc.room_code !== req.session.roomCode) {
+    return res.status(404).json({ error: '找不到該文件。' });
+  }
+  if (!fs.existsSync(doc.file_path)) {
+    return res.status(404).json({ error: '文件實體檔案已遺失。' });
+  }
+  res.setHeader('Content-Type', doc.mime_type);
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename*=UTF-8''${encodeURIComponent(doc.original_name)}`,
+  );
+  return fs.createReadStream(doc.file_path).pipe(res);
+});
+
+app.post(
+  '/api/rooms/:code/recordings',
+  requireRoomAuth,
+  (req, res, next) => {
+    uploadRecording.single('audio')(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ error: err.message || '錄音上傳失敗。' });
+      }
+      return next();
+    });
+  },
+  (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: '未收到錄音檔。' });
+    }
+    const code = req.session.roomCode;
+    const durationSec = Number(req.body.durationSec || 0);
+    const originalName =
+      decodeOriginalName(req.file.originalname) || `會議錄音-${Date.now()}.webm`;
+    const rec = addRecording({
+      id: crypto.randomUUID(),
+      roomCode: code,
+      originalName,
+      mimeType: req.file.mimetype || 'audio/webm',
+      filePath: req.file.path,
+      durationSec,
+      recordedByDepartment: req.session.department,
+      recordedByName: req.session.name,
+    });
+
+    const payload = {
+      id: rec.id,
+      room_code: rec.room_code,
+      original_name: rec.original_name,
+      mime_type: rec.mime_type,
+      duration_sec: rec.duration_sec,
+      recorded_by_department: rec.recorded_by_department,
+      recorded_by_name: rec.recorded_by_name,
+      created_at: rec.created_at,
+    };
+    io.to(code).emit('recording:added', payload);
+    return res.status(201).json({ recording: payload });
+  },
+);
+
+app.get('/api/files/recordings/:id', requireRoomAuth, (req, res) => {
+  const rec = getRecordingById(req.params.id);
+  if (!rec || rec.room_code !== req.session.roomCode) {
+    return res.status(404).json({ error: '找不到該錄音檔。' });
+  }
+  if (!fs.existsSync(rec.file_path)) {
+    return res.status(404).json({ error: '錄音實體檔案已遺失。' });
+  }
+  res.setHeader('Content-Type', rec.mime_type || 'audio/webm');
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename*=UTF-8''${encodeURIComponent(rec.original_name)}`,
+  );
+  return fs.createReadStream(rec.file_path).pipe(res);
+});
+
+app.post('/api/rooms/:code/recordings/:recordingId/transcribe', requireRoomAuth, async (req, res) => {
+  const code = req.session.roomCode;
+  const rec = getRecordingById(req.params.recordingId);
+  if (!rec || rec.room_code !== code) {
+    return res.status(404).json({ error: '找不到該錄音檔。' });
+  }
+  try {
+    const { provider, apiKey } = req.body || {};
+    const segments = await transcribeRecordingFile({
+      filePath: rec.file_path,
+      mimeType: rec.mime_type,
+      originalName: rec.original_name,
+      provider,
+      apiKey,
+    });
+
+    const baseTime = new Date(rec.created_at).getTime() || Date.now();
+    const inserted = [];
+    for (const seg of segments) {
+      const entry = addTranscript({
+        id: crypto.randomUUID(),
+        roomCode: code,
+        speakerDepartment: rec.recorded_by_department,
+        speakerName: `${rec.recorded_by_name} (錄音轉錄)`,
+        text: seg.text,
+        tag: 'normal',
+        source: 'recording',
+        timestampMs: Math.round(baseTime + (seg.offsetSec || 0) * 1000),
+      });
+      inserted.push(entry);
+      io.to(code).emit('transcript:added', entry);
+    }
+
+    return res.json({ count: inserted.length, transcripts: inserted });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || '錄音轉錄失敗。' });
+  }
+});
+
+app.post('/api/rooms/:code/summarize', requireRoomAuth, async (req, res) => {
+  const code = req.session.roomCode;
+  const room = getRoomByCode(code);
+  if (!room) {
+    return res.status(404).json({ error: '會議室不存在。' });
+  }
+  try {
+    const { provider = 'builtin', apiKey } = req.body || {};
+    const transcripts = listTranscripts(code);
+    const participants = listParticipantsHistory(code);
+    const organized = await organizeMeeting({
+      room,
+      transcripts,
+      notes: room.notes,
+      participants,
+      provider,
+      apiKey,
+    });
+    const saved = saveSummary({
+      id: crypto.randomUUID(),
+      roomCode: code,
+      provider,
+      content: organized,
+      createdBy: `[${req.session.department}] ${req.session.name}`,
+    });
+    io.to(code).emit('summary:updated', saved);
+    return res.json({ summary: saved });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || '會議重點整理失敗。' });
+  }
+});
+
+app.get('/api/rooms/:code/export', requireRoomAuth, (req, res) => {
+  const code = req.session.roomCode;
+  const room = getRoomByCode(code);
+  if (!room) {
+    return res.status(404).json({ error: '會議室不存在。' });
+  }
+  const md = buildFullExportMarkdown({
+    room,
+    participants: listParticipantsHistory(code),
+    summary: getLatestSummary(code),
+    notes: room.notes,
+    transcripts: listTranscripts(code),
+  });
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename*=UTF-8''${encodeURIComponent(`${room.title}-${room.code}.md`)}`,
+  );
+  return res.send(md);
+});
+
+// Serve built client in production if present
+const clientDistDir = path.resolve(__dirname, '../../client/dist');
+if (fs.existsSync(clientDistDir)) {
+  app.use(express.static(clientDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path.startsWith('/socket.io/')) {
+      return next();
+    }
+    return res.sendFile(path.join(clientDistDir, 'index.html'));
+  });
+}
+
+// ============================================================
+// SOCKET.IO REAL-TIME COLLABORATION & WEBRTC SIGNALING
+// ============================================================
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  const session = verifySessionToken(token);
+  if (!session) {
+    return next(new Error('AUTH_INVALID'));
+  }
+  const room = getRoomByCode(session.roomCode);
+  if (!room) {
+    return next(new Error('ROOM_NOT_FOUND'));
+  }
+  socket.session = session;
+  return next();
+});
+
+io.on('connection', (socket) => {
+  const { roomCode, participantId, department, name, role, color } = socket.session;
+  socket.join(roomCode);
+
+  if (!liveRooms.has(roomCode)) {
+    liveRooms.set(roomCode, new Map());
+  }
+  const roomMap = liveRooms.get(roomCode);
+  const participantState = {
+    socketId: socket.id,
+    participantId,
+    department,
+    name,
+    role,
+    color,
+    micOn: false,
+    camOn: false,
+    isRecording: false,
+    isSpeaking: false,
+    joinedAt: new Date().toISOString(),
+  };
+  roomMap.set(socket.id, participantState);
+  broadcastParticipants(roomCode);
+
+  // Notify others for WebRTC peer discovery
+  socket.to(roomCode).emit('peer:joined', participantState);
+
+  // Media status updates (mic, cam, recording, speaking)
+  socket.on('media:state', (patch = {}) => {
+    const current = roomMap.get(socket.id);
+    if (!current) return;
+    if (typeof patch.micOn === 'boolean') current.micOn = patch.micOn;
+    if (typeof patch.camOn === 'boolean') current.camOn = patch.camOn;
+    if (typeof patch.isRecording === 'boolean') current.isRecording = patch.isRecording;
+    if (typeof patch.isSpeaking === 'boolean') current.isSpeaking = patch.isSpeaking;
+    broadcastParticipants(roomCode);
+  });
+
+  // WebRTC signaling relay
+  socket.on('webrtc:offer', ({ targetSocketId, offer }) => {
+    if (!targetSocketId || !offer) return;
+    io.to(targetSocketId).emit('webrtc:offer', {
+      fromSocketId: socket.id,
+      fromParticipant: roomMap.get(socket.id),
+      offer,
+    });
+  });
+
+  socket.on('webrtc:answer', ({ targetSocketId, answer }) => {
+    if (!targetSocketId || !answer) return;
+    io.to(targetSocketId).emit('webrtc:answer', {
+      fromSocketId: socket.id,
+      answer,
+    });
+  });
+
+  socket.on('webrtc:ice-candidate', ({ targetSocketId, candidate }) => {
+    if (!targetSocketId || !candidate) return;
+    io.to(targetSocketId).emit('webrtc:ice-candidate', {
+      fromSocketId: socket.id,
+      candidate,
+    });
+  });
+
+  // Document sync
+  socket.on('document:select', ({ documentId, page = 1 }) => {
+    if (!documentId) return;
+    updateRoomActiveDocument(roomCode, documentId, page);
+    io.to(roomCode).emit('document:selected', {
+      documentId,
+      page,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  socket.on('document:page', ({ page }) => {
+    const pageNum = Math.max(1, Number(page || 1));
+    updateRoomPage(roomCode, pageNum);
+    socket.to(roomCode).emit('document:page-changed', {
+      page: pageNum,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  // Annotations
+  socket.on('annotation:add', ({ documentId, page, type, data }) => {
+    if (!documentId || !type || !data) return;
+    const saved = addAnnotation({
+      id: crypto.randomUUID(),
+      roomCode,
+      documentId,
+      page: Number(page || 1),
+      type,
+      data,
+      authorDepartment: department,
+      authorName: name,
+    });
+    io.to(roomCode).emit('annotation:added', saved);
+  });
+
+  socket.on('annotation:delete', ({ annotationId }) => {
+    if (!annotationId) return;
+    deleteAnnotation(roomCode, annotationId);
+    io.to(roomCode).emit('annotation:deleted', { annotationId });
+  });
+
+  socket.on('annotation:clear', ({ documentId, page }) => {
+    if (!documentId) return;
+    const pageNum = Number(page || 1);
+    clearPageAnnotations(roomCode, documentId, pageNum);
+    io.to(roomCode).emit('annotation:cleared', {
+      documentId,
+      page: pageNum,
+      by: `[${department}] ${name}`,
+    });
+  });
+
+  // Live laser / pointer cursor on document
+  socket.on('cursor:move', ({ documentId, page, x, y, active }) => {
+    socket.to(roomCode).emit('cursor:moved', {
+      socketId: socket.id,
+      department,
+      name,
+      color,
+      documentId,
+      page,
+      x,
+      y,
+      active: active !== false,
+    });
+  });
+
+  // Collaborative shared notes
+  socket.on('notes:update', ({ notes }) => {
+    if (typeof notes !== 'string') return;
+    const updated = updateRoomNotes(roomCode, notes, `[${department}] ${name}`);
+    socket.to(roomCode).emit('notes:updated', updated);
+  });
+
+  // Transcripts (live speech-to-text & manual entries)
+  socket.on('transcript:interim', ({ text }) => {
+    socket.to(roomCode).emit('transcript:interim', {
+      socketId: socket.id,
+      speakerDepartment: department,
+      speakerName: name,
+      color,
+      text: String(text || ''),
+    });
+  });
+
+  socket.on('transcript:add', ({ text, tag = 'normal', source = 'live', timestampMs }) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const entry = addTranscript({
+      id: crypto.randomUUID(),
+      roomCode,
+      speakerDepartment: department,
+      speakerName: name,
+      text: clean,
+      tag,
+      source,
+      timestampMs: timestampMs || Date.now(),
+    });
+    io.to(roomCode).emit('transcript:added', entry);
+  });
+
+  socket.on('transcript:update', ({ id, text, tag }) => {
+    if (!id) return;
+    const updated = updateTranscript(roomCode, id, { text, tag });
+    if (updated) {
+      io.to(roomCode).emit('transcript:updated', updated);
+    }
+  });
+
+  socket.on('transcript:delete', ({ id }) => {
+    if (!id) return;
+    deleteTranscript(roomCode, id);
+    io.to(roomCode).emit('transcript:deleted', { id });
+  });
+
+  // Chat messages
+  socket.on('chat:send', ({ text }) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const msg = addMessage({
+      id: crypto.randomUUID(),
+      roomCode,
+      senderDepartment: department,
+      senderName: name,
+      text: clean,
+    });
+    io.to(roomCode).emit('chat:added', msg);
+  });
+
+  socket.on('disconnect', () => {
+    roomMap.delete(socket.id);
+    if (roomMap.size === 0) {
+      liveRooms.delete(roomCode);
+    }
+    broadcastParticipants(roomCode);
+    socket.to(roomCode).emit('peer:left', { socketId: socket.id });
+    socket.to(roomCode).emit('cursor:moved', {
+      socketId: socket.id,
+      active: false,
+    });
+    socket.to(roomCode).emit('transcript:interim', {
+      socketId: socket.id,
+      text: '',
+    });
+  });
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`[DocMeet Server] listening on http://localhost:${PORT}`);
+});
