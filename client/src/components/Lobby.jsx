@@ -1,18 +1,30 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Building2,
+  Eye,
   FileText,
   KeyRound,
   Lock,
   LogIn,
   Mic,
   PlusCircle,
+  RefreshCw,
   Sparkles,
   User,
   Users,
 } from 'lucide-react';
 import { createRoom, fetchRecentRooms, joinRoom } from '../utils/api.js';
+
+function formatRelativeTime(iso) {
+  if (!iso) return '';
+  const diffMin = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60000));
+  if (diffMin < 1) return '剛剛建立';
+  if (diffMin < 60) return `${diffMin} 分鐘前`;
+  const hrs = Math.floor(diffMin / 60);
+  if (hrs < 24) return `${hrs} 小時前`;
+  return new Date(iso).toLocaleDateString('zh-TW');
+}
 
 export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
   const [mode, setMode] = useState(initialRoomCode ? 'join' : 'create');
@@ -21,15 +33,31 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
   const [password, setPassword] = useState('');
   const [department, setDepartment] = useState('');
   const [name, setName] = useState('');
+  const [isListed, setIsListed] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [recentRooms, setRecentRooms] = useState([]);
+  const [refreshingRooms, setRefreshingRooms] = useState(false);
+
+  const passwordInputRef = useRef(null);
+
+  const refreshRooms = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setRefreshingRooms(true);
+    try {
+      const res = await fetchRecentRooms();
+      setRecentRooms(res.rooms || []);
+    } catch {
+      // ignore transient network errors
+    } finally {
+      if (showSpinner) setRefreshingRooms(false);
+    }
+  }, []);
 
   useEffect(() => {
-    fetchRecentRooms()
-      .then((res) => setRecentRooms(res.rooms || []))
-      .catch(() => {});
-  }, []);
+    refreshRooms(false);
+    const timer = window.setInterval(() => refreshRooms(false), 10000);
+    return () => clearInterval(timer);
+  }, [refreshRooms]);
 
   useEffect(() => {
     if (initialRoomCode) {
@@ -37,6 +65,15 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
       setRoomCode(initialRoomCode);
     }
   }, [initialRoomCode]);
+
+  const handleSelectRoom = (code) => {
+    setMode('join');
+    setRoomCode(code);
+    setError('');
+    window.setTimeout(() => {
+      passwordInputRef.current?.focus();
+    }, 30);
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -63,6 +100,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
           password: password.trim(),
           department: department.trim(),
           name: name.trim(),
+          isListed,
         });
         onEnterRoom(res);
       } else {
@@ -111,15 +149,77 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
             PDF、簡報與共筆文件，會議過程自動錄音並整理成帶發言單位標記的逐字稿與會議紀要。
           </p>
 
+          {/* Prominent Active & Cached Rooms Directory */}
+          <div className="recent-rooms-box" style={{ marginBottom: 22 }}>
+            <div className="recent-rooms-header">
+              <h2 style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Users size={15} color="var(--accent)" />
+                目前線上與暫存會議室（點擊直接帶入代碼）
+              </h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="badge badge-accent">{recentRooms.length} 間</span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                  disabled={refreshingRooms}
+                  onClick={() => refreshRooms(true)}
+                  title="立即重新整理房間列表"
+                >
+                  <RefreshCw size={13} /> 重新整理
+                </button>
+              </div>
+            </div>
+
+            {recentRooms.length === 0 ? (
+              <div style={{ fontSize: 13, color: 'var(--ink-muted)', padding: '10px 4px' }}>
+                目前尚無公開暫存的會議室，可直接於右側建立新會議（設為公開的房間會即時出現在這裡，仍需密碼才能進入）。
+              </div>
+            ) : (
+              <div className="recent-list">
+                {recentRooms.map((r) => (
+                  <button
+                    key={r.code}
+                    type="button"
+                    className="recent-item"
+                    onClick={() => handleSelectRoom(r.code)}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span className="recent-title">{r.title}</span>
+                        {r.onlineCount > 0 ? (
+                          <span className="badge badge-accent" style={{ fontSize: 11 }}>
+                            進行中 · {r.onlineCount} 人
+                          </span>
+                        ) : (
+                          <span className="badge" style={{ fontSize: 11 }}>
+                            無人・暫存中
+                          </span>
+                        )}
+                      </div>
+                      <div className="recent-meta">
+                        主持人：[{r.hostDepartment}] {r.hostName}
+                        {r.docCount > 0 ? ` · ${r.docCount} 份文件` : ''}
+                        {r.transcriptCount > 0 ? ` · ${r.transcriptCount} 筆逐字稿` : ''}
+                        {` · ${formatRelativeTime(r.createdAt)}`}
+                      </div>
+                    </div>
+                    <span className="recent-code">{r.code}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="feature-list">
             <div className="feature-row">
               <div className="feature-icon">
                 <FileText size={18} />
               </div>
               <div>
-                <h3>同步文件檢視、標註與共筆</h3>
+                <h3>同步文件檢視、旋轉方向、標註與共筆</h3>
                 <p>
-                  上傳 PDF 或圖片即可全員同步翻頁、畫筆標註、釘選討論意見與即時雷射游標，隨時切換至線上共筆整理決議。
+                  上傳 PDF 或圖片即可全員同步翻頁與旋轉方向，支援主持人鎖定控頁、畫筆標註、釘選意見與即時共筆。
                 </p>
               </div>
             </div>
@@ -129,9 +229,9 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                 <Mic size={18} />
               </div>
               <div>
-                <h3>WebRTC 語音視訊通話＋多軌混合錄音</h3>
+                <h3>WebRTC 語音視訊通話＋會議錄音</h3>
                 <p>
-                  內建即時語音與可選開關視訊，錄音系統會自動混合與會者音訊並保存至房間，隨時回放或轉錄。
+                  內建即時語音與可選開關視訊，會議錄音自動保存於房間，隨時回放、下載或轉錄逐字稿。
                 </p>
               </div>
             </div>
@@ -141,46 +241,13 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                 <Sparkles size={18} />
               </div>
               <div>
-                <h3>即時逐字稿與結構化重點整理</h3>
+                <h3>即時逐字稿與多模型重點整理</h3>
                 <p>
-                  支援瀏覽器免費即時語音辨識（自動標註單位與發言者），亦支援接入 Gemini／OpenAI
-                  API 進行音檔精準轉錄與 AI 摘要匯出。
+                  支援瀏覽器免費即時語音辨識，亦支援自由切換 Gemini、OpenAI、Claude、Groq 等多模型整理並匯出 Markdown。
                 </p>
               </div>
             </div>
           </div>
-
-          {recentRooms.length > 0 && (
-            <div className="recent-rooms-box">
-              <div className="recent-rooms-header">
-                <h2>近期建立的會議室（仍需密碼進入）</h2>
-                <span className="badge">{recentRooms.length} 間</span>
-              </div>
-              <div className="recent-list">
-                {recentRooms.map((r) => (
-                  <button
-                    key={r.code}
-                    type="button"
-                    className="recent-item"
-                    onClick={() => {
-                      setMode('join');
-                      setRoomCode(r.code);
-                      setError('');
-                    }}
-                  >
-                    <div>
-                      <div className="recent-title">{r.title}</div>
-                      <div className="recent-meta">
-                        主持人：[{r.hostDepartment}] {r.hostName}
-                        {r.onlineCount > 0 ? ` · 目前線上 ${r.onlineCount} 人` : ''}
-                      </div>
-                    </div>
-                    <span className="recent-code">{r.code}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </section>
 
         <section className="auth-card" aria-label="會議室進入表單">
@@ -221,7 +288,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                   id="input-room-title"
                   className="input"
                   type="text"
-                  placeholder="例如：Q4 產品規格審查會議"
+                  placeholder="例如：第一工務所 路權協商會議"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                 />
@@ -235,7 +302,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                   id="input-room-code"
                   className="input input-mono"
                   type="text"
-                  placeholder="例如：AB3-9K2"
+                  placeholder="點左側房間帶入，或手動輸入如 AB3-9K2"
                   value={roomCode}
                   onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
                   required
@@ -250,6 +317,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                 <span className="req">*</span>
               </label>
               <input
+                ref={passwordInputRef}
                 id="input-room-password"
                 className="input"
                 type="password"
@@ -260,6 +328,30 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                 required
               />
             </div>
+
+            {mode === 'create' && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 13,
+                  color: 'var(--ink-secondary)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  id="checkbox-room-listed"
+                  type="checkbox"
+                  checked={isListed}
+                  onChange={(e) => setIsListed(e.target.checked)}
+                  style={{ accentColor: 'var(--accent)', width: 15, height: 15 }}
+                />
+                <Eye size={14} color="var(--accent)" />
+                <span>顯示於首頁會議室清單（取消勾選則隱藏，僅能靠代碼加入）</span>
+              </label>
+            )}
 
             <div className="form-divider">
               <Users size={13} /> 與會者身分登記（顯示於標註與逐字稿）
@@ -274,7 +366,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
                   id="input-department"
                   className="input"
                   type="text"
-                  placeholder="例如：資訊處、設計部"
+                  placeholder="例如：第一工務所、資訊處"
                   value={department}
                   onChange={(e) => setDepartment(e.target.value)}
                   required
@@ -317,7 +409,7 @@ export default function Lobby({ initialRoomCode = '', onEnterRoom }) {
             </button>
 
             <p className="helper-note">
-              密碼於伺服器以加密雜湊驗證，絕不明文儲存。進入會議室後可隨時複製邀請連結分享給其他單位同仁。
+              密碼於伺服器以加密雜湊驗證，絕不明文儲存。進入會議室後可隨時複製邀請連結，主持人也可一鍵結束並刪除房間。
             </p>
           </form>
         </section>

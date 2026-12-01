@@ -27,6 +27,7 @@ import {
   clearPageAnnotations,
   createRoom,
   deleteAnnotation,
+  deleteRoomCascade,
   deleteTranscript,
   getDocumentById,
   getLatestSummary,
@@ -176,6 +177,7 @@ function sanitizeRoom(room) {
     activeDocumentId: room.active_document_id,
     currentPage: room.current_page,
     hostSyncOnly: Boolean(room.host_sync_only),
+    isListed: room.is_listed !== 0,
     rotations,
     notes: room.notes,
     notesUpdatedBy: room.notes_updated_by,
@@ -206,13 +208,15 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/rooms/recent', (_req, res) => {
-  const recent = listRecentRooms(8).map((r) => ({
+  const recent = listRecentRooms(12).map((r) => ({
     code: r.code,
     title: r.title,
     hostDepartment: r.host_department,
     hostName: r.host_name,
     createdAt: r.created_at,
     onlineCount: getRoomParticipants(r.code).length,
+    docCount: Number(r.doc_count || 0),
+    transcriptCount: Number(r.transcript_count || 0),
   }));
   res.json({ rooms: recent });
 });
@@ -222,6 +226,7 @@ app.post('/api/rooms', (req, res) => {
   const password = String(req.body.password || '').trim();
   const department = String(req.body.department || '').trim();
   const name = String(req.body.name || '').trim();
+  const isListed = req.body.isListed !== false;
 
   if (!password || password.length < 4) {
     return res.status(400).json({ error: '請設定至少 4 碼的房間密碼。' });
@@ -257,6 +262,7 @@ app.post('/api/rooms', (req, res) => {
     hostDepartment: department,
     hostName: name,
     defaultNotes,
+    isListed,
   });
 
   logParticipantJoin({ roomCode: code, department, name, role: 'host' });
@@ -277,6 +283,19 @@ app.post('/api/rooms', (req, res) => {
     room: sanitizeRoom(room),
     me: { participantId, department, name, role: 'host', color },
   });
+});
+
+app.delete('/api/rooms/:code', requireRoomAuth, (req, res) => {
+  if (req.session.role !== 'host') {
+    return res.status(403).json({ error: '只有會議室主持人可以結束並刪除房間。' });
+  }
+  const code = req.session.roomCode;
+  io.to(code).emit('room:closed', {
+    by: `[${req.session.department}] ${req.session.name}`,
+  });
+  liveRooms.delete(code);
+  deleteRoomCascade(code);
+  return res.json({ ok: true });
 });
 
 app.post('/api/rooms/:code/join', (req, res) => {

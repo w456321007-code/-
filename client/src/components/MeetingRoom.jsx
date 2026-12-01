@@ -11,11 +11,13 @@ import {
   MicOff,
   Settings2,
   Square,
+  Trash2,
   Users,
   Video,
   VideoOff,
 } from 'lucide-react';
 import {
+  deleteRoom,
   fetchRoomState,
   loadAiConfig,
   saveAiConfig,
@@ -264,6 +266,13 @@ export default function MeetingRoom({ session, onLeave }) {
       setSummary(savedSummary);
     });
 
+    s.on('room:closed', ({ by }) => {
+      if (by !== `[${me.department}] ${me.name}`) {
+        window.alert(`主持人 ${by} 已結束並刪除此會議室，所有暫存檔案已清除。`);
+      }
+      onLeave();
+    });
+
     return () => {
       s.disconnect();
     };
@@ -308,6 +317,19 @@ export default function MeetingRoom({ session, onLeave }) {
     setAiConfig(nextConfig);
     saveAiConfig(nextConfig);
     pushToast('已更新 AI 整理與轉錄設定。', 'success');
+  };
+
+  const handleDeleteRoom = async () => {
+    const confirmed = window.confirm(
+      `確定要徹底結束並刪除會議室「${room.title} (${room.code})」嗎？\n\n此操作將立即清除房間內所有上傳的 PDF、圖片、錄音檔與逐字稿（刪除前建議先匯出 .md 與下載錄音）。`,
+    );
+    if (!confirmed) return;
+    try {
+      await deleteRoom(room.code, token);
+      onLeave();
+    } catch (err) {
+      pushToast(err.message || '刪除會議室失敗', 'error');
+    }
   };
 
   // Combine local & remote live captions for floating caption banner
@@ -380,6 +402,19 @@ export default function MeetingRoom({ session, onLeave }) {
           >
             <Settings2 size={14} /> AI 設定
           </button>
+
+          {me.role === 'host' && (
+            <button
+              id="btn-delete-room"
+              type="button"
+              className="btn btn-sm"
+              style={{ color: 'var(--danger)', borderColor: '#f0b8b6', background: 'var(--danger-soft)' }}
+              onClick={handleDeleteRoom}
+              title="立即徹底結束會議並清除房間內所有檔案與逐字稿"
+            >
+              <Trash2 size={14} /> 結束並刪除房間
+            </button>
+          )}
         </div>
       </header>
 

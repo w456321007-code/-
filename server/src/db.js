@@ -35,6 +35,7 @@ db.exec(`
     active_document_id TEXT,
     current_page INTEGER NOT NULL DEFAULT 1,
     host_sync_only INTEGER NOT NULL DEFAULT 0,
+    is_listed INTEGER NOT NULL DEFAULT 1,
     rotations_json TEXT NOT NULL DEFAULT '{}',
     notes TEXT NOT NULL DEFAULT '',
     notes_updated_by TEXT,
@@ -125,11 +126,19 @@ db.exec(`
   );
 `);
 
-export function createRoom({ code, title, passwordHash, hostDepartment, hostName, defaultNotes }) {
+export function createRoom({
+  code,
+  title,
+  passwordHash,
+  hostDepartment,
+  hostName,
+  defaultNotes,
+  isListed = true,
+}) {
   const now = new Date().toISOString();
   const stmt = db.prepare(`
-    INSERT INTO rooms (code, title, password_hash, host_department, host_name, notes, notes_updated_by, notes_updated_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO rooms (code, title, password_hash, host_department, host_name, is_listed, notes, notes_updated_by, notes_updated_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     code,
@@ -137,6 +146,7 @@ export function createRoom({ code, title, passwordHash, hostDepartment, hostName
     passwordHash,
     hostDepartment,
     hostName,
+    isListed ? 1 : 0,
     defaultNotes,
     `[${hostDepartment}] ${hostName}`,
     now,
@@ -149,15 +159,44 @@ export function getRoomByCode(code) {
   return db.prepare('SELECT * FROM rooms WHERE code = ?').get(code) || null;
 }
 
-export function listRecentRooms(limit = 8) {
+export function listRecentRooms(limit = 12) {
   return db
     .prepare(
-      `SELECT code, title, host_department, host_name, created_at
-       FROM rooms
-       ORDER BY created_at DESC
+      `SELECT
+         r.code,
+         r.title,
+         r.host_department,
+         r.host_name,
+         r.created_at,
+         (SELECT COUNT(*) FROM documents d WHERE d.room_code = r.code) AS doc_count,
+         (SELECT COUNT(*) FROM transcripts t WHERE t.room_code = r.code) AS transcript_count
+       FROM rooms r
+       WHERE r.is_listed = 1
+       ORDER BY r.created_at DESC
        LIMIT ?`,
     )
     .all(limit);
+}
+
+export function deleteRoomCascade(roomCode) {
+  const docs = db
+    .prepare('SELECT file_path FROM documents WHERE room_code = ?')
+    .all(roomCode);
+  const recs = db
+    .prepare('SELECT file_path FROM recordings WHERE room_code = ?')
+    .all(roomCode);
+
+  db.prepare('DELETE FROM rooms WHERE code = ?').run(roomCode);
+
+  for (const row of [...docs, ...recs]) {
+    if (row?.file_path) {
+      try {
+        fs.unlinkSync(row.file_path);
+      } catch {
+        // ignore missing files
+      }
+    }
+  }
 }
 
 export function logParticipantJoin({ roomCode, department, name, role }) {
@@ -182,6 +221,7 @@ export function listParticipantsHistory(roomCode) {
 // Safe column migrations for existing databases
 for (const sql of [
   'ALTER TABLE rooms ADD COLUMN host_sync_only INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE rooms ADD COLUMN is_listed INTEGER NOT NULL DEFAULT 1',
   "ALTER TABLE rooms ADD COLUMN rotations_json TEXT NOT NULL DEFAULT '{}'",
 ]) {
   try {

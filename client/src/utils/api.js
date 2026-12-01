@@ -140,11 +140,19 @@ export async function fetchRecentRooms() {
   return parseJsonResponse(res);
 }
 
-export async function createRoom({ title, password, department, name }) {
+export async function createRoom({ title, password, department, name, isListed = true }) {
   const res = await fetch('/api/rooms', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, password, department, name }),
+    body: JSON.stringify({ title, password, department, name, isListed }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function deleteRoom(code, token) {
+  const res = await fetch(`/api/rooms/${encodeURIComponent(code)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
   });
   return parseJsonResponse(res);
 }
