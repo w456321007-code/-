@@ -27,6 +27,7 @@ import {
   clearPageAnnotations,
   createRoom,
   deleteAnnotation,
+  deleteDocumentCascade,
   deleteRoomCascade,
   deleteTranscript,
   getDocumentById,
@@ -458,6 +459,42 @@ app.post(
     return res.status(201).json({ document: payload, convertedFromOffice });
   },
 );
+
+app.delete('/api/rooms/:code/documents/:id', requireRoomAuth, (req, res) => {
+  const code = req.session.roomCode;
+  const doc = getDocumentById(req.params.id);
+  if (!doc || doc.room_code !== code) {
+    return res.status(404).json({ error: '找不到要刪除的文件。' });
+  }
+  const isHost = req.session.role === 'host';
+  const isUploader =
+    doc.uploaded_by_department === req.session.department &&
+    doc.uploaded_by_name === req.session.name;
+  if (!isHost && !isUploader) {
+    return res.status(403).json({ error: '只有主持人或原上傳者可以刪除此文件。' });
+  }
+
+  const result = deleteDocumentCascade(code, doc.id);
+  if (!result) {
+    return res.status(404).json({ error: '找不到要刪除的文件。' });
+  }
+
+  io.to(code).emit('document:deleted', {
+    documentId: doc.id,
+    originalName: doc.original_name,
+    activeDocumentId: result.nextActiveDocumentId,
+    currentPage: result.nextPage,
+    rotations: result.nextRotations,
+    by: `[${req.session.department}] ${req.session.name}`,
+  });
+
+  return res.json({
+    ok: true,
+    documentId: doc.id,
+    activeDocumentId: result.nextActiveDocumentId,
+    currentPage: result.nextPage,
+  });
+});
 
 app.get('/api/files/documents/:id', requireRoomAuth, (req, res) => {
   const doc = getDocumentById(req.params.id);

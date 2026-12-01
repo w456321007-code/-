@@ -192,6 +192,17 @@ export async function uploadDocumentFile(code, token, file) {
   return parseJsonResponse(res);
 }
 
+export async function deleteDocumentFile(code, token, documentId) {
+  const res = await fetch(
+    `/api/rooms/${encodeURIComponent(code)}/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
+  return parseJsonResponse(res);
+}
+
 export async function uploadRecordingBlob(code, token, blob, filename, durationSec) {
   const form = new FormData();
   form.append('audio', blob, filename);

@@ -28,10 +28,11 @@ import {
   Undo2,
   Unlock,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { documentFileUrl, uploadDocumentFile } from '../utils/api.js';
+import { deleteDocumentFile, documentFileUrl, uploadDocumentFile } from '../utils/api.js';
 import {
   sliceStrokeByEraserPath,
   strokeHitByEraserSegment,
@@ -215,6 +216,7 @@ export default function DocumentStage({
   const [zoom, setZoom] = useState(100);
   const [pinchScale, setPinchScale] = useState(1);
   const [uploading, setUploading] = useState(false);
+  const [deletingDocId, setDeletingDocId] = useState(null);
   const [pdfLoading, setPdfLoading] = useState(false);
 
   // Annotation state
@@ -488,6 +490,26 @@ export default function DocumentStage({
       onToast?.(err.message || '檔案上傳失敗', 'error');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const canDeleteDocument = (doc) =>
+    isHost ||
+    (doc.uploaded_by_department === me.department && doc.uploaded_by_name === me.name);
+
+  const handleDeleteDocument = async (doc) => {
+    if (!doc || deletingDocId) return;
+    const ok = window.confirm(
+      `確定要刪除文件「${doc.original_name}」嗎？\n此檔案及該文件上的所有標註與反白記錄將會一併移除。`,
+    );
+    if (!ok) return;
+    setDeletingDocId(doc.id);
+    try {
+      await deleteDocumentFile(room.code, token, doc.id);
+    } catch (err) {
+      onToast?.(err.message || '刪除文件失敗', 'error');
+    } finally {
+      setDeletingDocId(null);
     }
   };
 
@@ -1355,18 +1377,40 @@ export default function DocumentStage({
       {stageMode === 'document' && activeDoc && (
         <div className="doc-subbar">
           <div className="doc-pills">
-            {documents.map((doc) => (
-              <button
-                key={doc.id}
-                type="button"
-                className={`doc-pill ${doc.id === activeDoc.id ? 'active' : ''}`}
-                onClick={() => selectDocument(doc.id)}
-                title={`${doc.original_name}（由 [${doc.uploaded_by_department}] ${doc.uploaded_by_name} 上傳）`}
-              >
-                <FileText size={13} style={{ flexShrink: 0 }} />
-                <span>{doc.original_name}</span>
-              </button>
-            ))}
+            {documents.map((doc) => {
+              const deletable = canDeleteDocument(doc);
+              return (
+                <div
+                  key={doc.id}
+                  className={`doc-pill ${doc.id === activeDoc.id ? 'active' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="doc-pill-main"
+                    onClick={() => selectDocument(doc.id)}
+                    title={`${doc.original_name}（由 [${doc.uploaded_by_department}] ${doc.uploaded_by_name} 上傳）`}
+                  >
+                    <FileText size={13} style={{ flexShrink: 0 }} />
+                    <span>{doc.original_name}</span>
+                  </button>
+                  {deletable && (
+                    <button
+                      type="button"
+                      className="doc-pill-del"
+                      disabled={deletingDocId === doc.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteDocument(doc);
+                      }}
+                      title={`刪除文件「${doc.original_name}」`}
+                      aria-label={`刪除文件 ${doc.original_name}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <div className="toolbar-group">

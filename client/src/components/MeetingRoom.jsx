@@ -176,6 +176,20 @@ export default function MeetingRoom({ session, onLeave }) {
       if (currentPage) setSyncedPage(currentPage);
     });
 
+    s.on(
+      'document:deleted',
+      ({ documentId, originalName, activeDocumentId: nextId, currentPage, rotations: nextRotations, by }) => {
+        setDocuments((prev) => prev.filter((d) => d.id !== documentId));
+        setAnnotations((prev) => prev.filter((a) => a.documentId !== documentId));
+        setActiveDocumentId(nextId ?? null);
+        setSyncedPage(currentPage || 1);
+        if (nextRotations) setRotations(nextRotations);
+        if (by && originalName) {
+          pushToast(`${by} 已刪除文件「${originalName}」`);
+        }
+      },
+    );
+
     s.on('document:selected', ({ documentId, page }) => {
       setActiveDocumentId(documentId);
       setSyncedPage(page || 1);

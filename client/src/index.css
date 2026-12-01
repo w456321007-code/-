@@ -752,18 +752,50 @@ button {
   border: 1px solid var(--border);
   background: var(--surface);
   border-radius: 7px;
-  padding: 4px 10px;
+  padding: 2px 4px 2px 8px;
   font-size: 12px;
   color: var(--ink-secondary);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 220px;
+  gap: 4px;
+  max-width: 240px;
 }
-.doc-pill span {
+.doc-pill-main {
+  border: none;
+  background: transparent;
+  padding: 2px 4px 2px 0;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+.doc-pill-main span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.doc-pill-del {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.doc-pill-del:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 .doc-pill.active {
   border-color: var(--accent);

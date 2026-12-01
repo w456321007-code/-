@@ -314,6 +314,69 @@ export function listDocuments(roomCode) {
     .all(roomCode);
 }
 
+export function deleteDocumentCascade(roomCode, documentId) {
+  const doc = db
+    .prepare('SELECT * FROM documents WHERE room_code = ? AND id = ?')
+    .get(roomCode, documentId);
+  if (!doc) return null;
+
+  db.prepare('DELETE FROM annotations WHERE room_code = ? AND document_id = ?').run(
+    roomCode,
+    documentId,
+  );
+  db.prepare('DELETE FROM documents WHERE room_code = ? AND id = ?').run(
+    roomCode,
+    documentId,
+  );
+
+  // Clean up rotations belonging to this document
+  const room = getRoomByCode(roomCode);
+  let nextRotations = {};
+  if (room) {
+    try {
+      nextRotations = JSON.parse(room.rotations_json || '{}');
+    } catch {
+      nextRotations = {};
+    }
+    const prefix = `${documentId}:`;
+    for (const key of Object.keys(nextRotations)) {
+      if (key.startsWith(prefix)) {
+        delete nextRotations[key];
+      }
+    }
+    db.prepare('UPDATE rooms SET rotations_json = ? WHERE code = ?').run(
+      JSON.stringify(nextRotations),
+      roomCode,
+    );
+  }
+
+  // Update room active document if we just deleted the active one
+  const remaining = listDocuments(roomCode);
+  let nextActiveDocumentId = room?.active_document_id || null;
+  let nextPage = room?.current_page || 1;
+  if (nextActiveDocumentId === documentId) {
+    nextActiveDocumentId = remaining[0]?.id || null;
+    nextPage = 1;
+    updateRoomActiveDocument(roomCode, nextActiveDocumentId, nextPage);
+  }
+
+  // Delete physical file from disk
+  if (doc.file_path) {
+    try {
+      fs.unlinkSync(doc.file_path);
+    } catch {
+      // ignore missing file
+    }
+  }
+
+  return {
+    deletedDoc: doc,
+    nextActiveDocumentId,
+    nextPage,
+    nextRotations,
+  };
+}
+
 export function addAnnotation(ann) {
   const now = new Date().toISOString();
   db.prepare(
