@@ -752,6 +752,7 @@ export default function DocumentStage({
 
   const handlePointerDown = (e) => {
     if (!activeDoc || isPinchingRef.current) return;
+    if (e.target?.closest?.('.pin-marker')) return;
     // Ignore secondary touch pointers during multi-touch
     if (e.pointerType === 'touch' && !e.isPrimary) return;
 
@@ -1751,6 +1752,8 @@ export default function DocumentStage({
                       left: `${(pin.data?.x || 0) * 100}%`,
                       top: `${(pin.data?.y || 0) * 100}%`,
                     }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onPointerUp={(e) => e.stopPropagation()}
                   >
                     <div className="pin-bubble">
                       <div>
@@ -1765,6 +1768,7 @@ export default function DocumentStage({
                             type="button"
                             className="btn btn-ghost btn-icon"
                             style={{ width: 22, height: 22 }}
+                            onPointerDown={(e) => e.stopPropagation()}
                             onClick={(e) => {
                               e.stopPropagation();
                               socket?.emit('annotation:delete', {
@@ -1784,34 +1788,52 @@ export default function DocumentStage({
                 <div
                   className="pin-marker"
                   style={{
-                    left: `${pendingPin.x * 100}%`,
+                    left: `${Math.min(82, Math.max(18, pendingPin.x * 100))}%`,
                     top: `${pendingPin.y * 100}%`,
-                    zIndex: 12,
+                    transform:
+                      pendingPin.y < 0.16
+                        ? 'translate(-50%, 8px)'
+                        : 'translate(-50%, -100%)',
+                    zIndex: 20,
                   }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerMove={(e) => e.stopPropagation()}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <form
                     onSubmit={submitPin}
-                    onClick={(e) => e.stopPropagation()}
                     style={{
                       background: '#fff',
-                      border: '1px solid var(--accent)',
+                      border: '1.5px solid var(--accent)',
                       borderRadius: 10,
                       padding: 8,
                       boxShadow: 'var(--shadow-md)',
                       display: 'flex',
+                      alignItems: 'center',
                       gap: 6,
-                      width: 240,
+                      width: 260,
                     }}
                   >
                     <input
+                      id="input-pin-comment"
                       className="input"
-                      style={{ padding: '6px 8px', fontSize: 12.5 }}
+                      style={{
+                        padding: '6px 8px',
+                        fontSize: 13,
+                        userSelect: 'text',
+                        WebkitUserSelect: 'text',
+                      }}
                       autoFocus
                       placeholder="輸入此處討論意見..."
                       value={pinText}
                       onChange={(e) => setPinText(e.target.value)}
                     />
-                    <button type="submit" className="btn btn-primary btn-sm">
+                    <button
+                      id="btn-submit-pin"
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                    >
                       釘選
                     </button>
                     <button
