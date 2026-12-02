@@ -11,7 +11,6 @@ function MediaTile({
   onSpotlight,
 }) {
   const videoRef = useRef(null);
-  const audioRef = useRef(null);
 
   const videoTracks = stream
     ? stream.getVideoTracks().filter((t) => t.readyState === 'live')
@@ -30,14 +29,6 @@ function MediaTile({
       el.srcObject = null;
     }
   }, [stream, hasVideo]);
-
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!isLocal && el && stream) {
-      el.srcObject = stream;
-      el.play?.().catch(() => {});
-    }
-  }, [stream, isLocal]);
 
   const initials = (participant.name || '?').slice(0, 2);
 
@@ -118,8 +109,6 @@ function MediaTile({
           {initials}
         </div>
       )}
-
-      {!isLocal && stream && <audio ref={audioRef} autoPlay playsInline />}
 
       <div className="tile-label">
         <span title={`[${participant.department}] ${participant.name}`}>

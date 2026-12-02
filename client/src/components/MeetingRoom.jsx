@@ -21,6 +21,8 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   deleteRoom,
@@ -31,6 +33,7 @@ import {
 import { useWebRTC } from '../hooks/useWebRTC.js';
 import { useSpeechTranscript } from '../hooks/useSpeechTranscript.js';
 import VideoStrip from './VideoStrip.jsx';
+import RemoteAudioLayer from './RemoteAudioLayer.jsx';
 import DocumentStage from './DocumentStage.jsx';
 import RightSidebar from './RightSidebar.jsx';
 import AiSettingsModal from './AiSettingsModal.jsx';
@@ -62,6 +65,10 @@ export default function MeetingRoom({ session, onLeave }) {
   );
   const [handRaised, setHandRaised] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [speakerGain, setSpeakerGain] = useState(1); // 0..2.5 (1 = 100%, >1 = voice boost)
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [audioUnlockSignal, setAudioUnlockSignal] = useState(0);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [rotations, setRotations] = useState(initialRoom.rotations || {});
   const [annotations, setAnnotations] = useState([]);
   const [remoteCursors, setRemoteCursors] = useState({});
@@ -91,6 +98,30 @@ export default function MeetingRoom({ session, onLeave }) {
 
   const notesDebounceRef = useRef(null);
   const leftGuardRef = useRef(false);
+  const audioMenuRef = useRef(null);
+
+  // Auto-unlock browser audio playback on next user gesture if autoplay was blocked
+  useEffect(() => {
+    if (!autoplayBlocked) return undefined;
+    const unlock = () => {
+      setAudioUnlockSignal((n) => n + 1);
+      setAutoplayBlocked(false);
+    };
+    window.addEventListener('pointerdown', unlock, { once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, [autoplayBlocked]);
+
+  // Close audio settings popover on outside click
+  useEffect(() => {
+    if (!audioMenuOpen) return undefined;
+    const onOutside = (e) => {
+      if (audioMenuRef.current && !audioMenuRef.current.contains(e.target)) {
+        setAudioMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    return () => document.removeEventListener('pointerdown', onOutside);
+  }, [audioMenuOpen]);
 
   const leaveOnceWithAlert = useCallback(
     (msg) => {
@@ -596,6 +627,29 @@ export default function MeetingRoom({ session, onLeave }) {
         </div>
       </header>
 
+      {/* Persistent Remote Audio Playback (stays active even when video strip is collapsed) */}
+      <RemoteAudioLayer
+        remoteStreams={webrtc.remoteStreams}
+        volumeGain={speakerGain}
+        unlockSignal={audioUnlockSignal}
+        onAutoplayBlocked={setAutoplayBlocked}
+      />
+
+      {autoplayBlocked && (
+        <div
+          className="audio-unlock-banner"
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            setAudioUnlockSignal((n) => n + 1);
+            setAutoplayBlocked(false);
+          }}
+        >
+          <VolumeX size={16} />
+          <span>瀏覽器暫時靜音了會議語音 — 點擊這裡立即開啟對方聲音</span>
+        </div>
+      )}
+
       {/* Main Split Workspace */}
       <div className="room-workspace">
         <main className="stage-column">
@@ -650,7 +704,110 @@ export default function MeetingRoom({ session, onLeave }) {
             >
               {webrtc.micOn ? <Mic size={16} /> : <MicOff size={16} />}
               {webrtc.micOn ? '麥克風已開' : '開啟麥克風'}
+              {webrtc.micOn && (
+                <span className="mic-level-bar" title="即時收音音量">
+                  <span
+                    className="mic-level-fill"
+                    style={{ width: `${Math.max(8, webrtc.micLevel)}%` }}
+                  />
+                </span>
+              )}
             </button>
+
+            {/* Speaker volume / voice boost + microphone selector */}
+            <div ref={audioMenuRef} className="audio-popover-wrap">
+              <button
+                id="btn-audio-settings"
+                type="button"
+                className={`dock-btn ${speakerGain > 1 ? 'active' : ''}`}
+                onClick={() => setAudioMenuOpen((v) => !v)}
+                title="調整對方人聲放大音量（最高 250%）與切換麥克風輸入裝置"
+              >
+                {speakerGain === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                聲音 {Math.round(speakerGain * 100)}%
+              </button>
+
+              {audioMenuOpen && (
+                <div className="audio-popover" role="dialog" aria-label="語音清晰度與裝置設定">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: 12.5 }}>對方語音音量／人聲放大</strong>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontFamily: 'var(--font-mono)',
+                        fontWeight: 700,
+                        color: speakerGain > 1 ? 'var(--accent)' : 'var(--ink-secondary)',
+                      }}
+                    >
+                      {Math.round(speakerGain * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="250"
+                    step="10"
+                    value={Math.round(speakerGain * 100)}
+                    onChange={(e) => setSpeakerGain(Number(e.target.value) / 100)}
+                    style={{ width: '100%', accentColor: 'var(--accent)' }}
+                  />
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    {[
+                      { label: '100% 正常', val: 1 },
+                      { label: '160% 放大', val: 1.6 },
+                      { label: '220% 超清晰', val: 2.2 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        className={`btn btn-sm ${
+                          Math.abs(speakerGain - preset.val) < 0.05 ? 'btn-soft' : ''
+                        }`}
+                        style={{ flex: 1, height: 26, padding: '0 4px', fontSize: 11 }}
+                        onClick={() => setSpeakerGain(preset.val)}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {webrtc.audioInputs.length > 0 && (
+                    <div className="field" style={{ gap: 4, marginTop: 2 }}>
+                      <label htmlFor="select-mic-device" style={{ fontSize: 11.5 }}>
+                        麥克風輸入裝置（避免誤用到遠距離視訊鏡頭麥克風）
+                      </label>
+                      <select
+                        id="select-mic-device"
+                        className="input"
+                        style={{ padding: '5px 8px', fontSize: 12 }}
+                        value={webrtc.selectedMicId}
+                        onChange={(e) => webrtc.selectMicDevice(e.target.value)}
+                      >
+                        <option value="">系統預設麥克風</option>
+                        {webrtc.audioInputs.map((d) => (
+                          <option key={d.deviceId} value={d.deviceId}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ width: '100%', justifyContent: 'center', fontSize: 12 }}
+                    onClick={() => {
+                      setAudioUnlockSignal((n) => n + 1);
+                      setAutoplayBlocked(false);
+                      pushToast('已重新喚醒所有與會者語音播放。', 'success');
+                    }}
+                  >
+                    <Volume2 size={13} /> 聽不到聲音？點此重新喚醒播放
+                  </button>
+                </div>
+              )}
+            </div>
 
             <button
               id="btn-toggle-cam"

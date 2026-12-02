@@ -10,6 +10,56 @@ const DEFAULT_ICE_SERVERS = {
   ],
 };
 
+function buildAudioConstraints(deviceId = '') {
+  return {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+    sampleRate: 48000,
+    ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
+  };
+}
+
+// Tune Opus SDP for crisp speech clarity + packet-loss resilience (in-band FEC + 64kbps voice)
+function enhanceOpusSdp(sdp) {
+  if (!sdp || typeof sdp !== 'string') return sdp;
+  const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
+  if (!opusMatch) return sdp;
+  const pt = opusMatch[1];
+  const fmtpRe = new RegExp(`(a=fmtp:${pt}\\s+[^\\r\\n]+)`, 'i');
+  if (fmtpRe.test(sdp)) {
+    return sdp.replace(fmtpRe, (line) => {
+      let next = line;
+      if (!/useinbandfec=/i.test(next)) next += ';useinbandfec=1';
+      if (!/maxaveragebitrate=/i.test(next)) next += ';maxaveragebitrate=64000';
+      if (!/ptime=/i.test(next)) next += ';ptime=20';
+      return next;
+    });
+  }
+  return sdp.replace(
+    new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000[^\\r\\n]*)`, 'i'),
+    `$1\r\na=fmtp:${pt} minptime=10;useinbandfec=1;maxaveragebitrate=64000`,
+  );
+}
+
+function applyAudioSenderBitrate(pc) {
+  if (!pc?.getSenders) return;
+  for (const sender of pc.getSenders()) {
+    if (sender.track?.kind !== 'audio') continue;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = 64000;
+      sender.setParameters(params).catch?.(() => {});
+    } catch {
+      // ignore unsupported browser parameter APIs
+    }
+  }
+}
+
 export function useWebRTC({ socket, roomCode, token, participants = [], onToast }) {
   const [localStream, setLocalStream] = useState(null);
   const [micOn, setMicOn] = useState(false);
@@ -18,9 +68,13 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const [remoteStreams, setRemoteStreams] = useState({});
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [audioInputs, setAudioInputs] = useState([]);
+  const [selectedMicId, setSelectedMicId] = useState('');
+  const [micLevel, setMicLevel] = useState(0);
 
   const rtcConfigRef = useRef(DEFAULT_ICE_SERVERS);
   const localStreamRef = useRef(null);
+  const selectedMicIdRef = useRef('');
   const participantsRef = useRef(participants);
   const peersRef = useRef(new Map());
   const pendingCandidatesRef = useRef(new Map());
@@ -35,6 +89,101 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const recordedChunksRef = useRef([]);
   const recordStartRef = useRef(0);
   const recordTimerRef = useRef(null);
+
+  const refreshAudioDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `麥克風裝置 ${idx + 1}`,
+        }));
+      setAudioInputs(mics);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshAudioDevices();
+    if (!navigator.mediaDevices?.addEventListener) return undefined;
+    navigator.mediaDevices.addEventListener('devicechange', refreshAudioDevices);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', refreshAudioDevices);
+    };
+  }, [refreshAudioDevices]);
+
+  // Live microphone volume meter & speaking indicator broadcast
+  useEffect(() => {
+    const audioTrack = localStream?.getAudioTracks().find((t) => t.readyState === 'live');
+    if (!micOn || !audioTrack) {
+      setMicLevel(0);
+      socket?.emit('media:state', { isSpeaking: false });
+      return undefined;
+    }
+
+    let rafId = null;
+    let ctx = null;
+    let lastSpeaking = false;
+    let lastChangeAt = 0;
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return undefined;
+      ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.7;
+      source.connect(analyser);
+
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let frameCount = 0;
+
+      const tick = () => {
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const level = Math.min(100, Math.round(rms * 380));
+        frameCount += 1;
+        if (frameCount % 3 === 0) {
+          setMicLevel(level);
+        }
+        const now = Date.now();
+        const speakingNow = level >= 12;
+        if (speakingNow !== lastSpeaking && now - lastChangeAt > 260) {
+          lastSpeaking = speakingNow;
+          lastChangeAt = now;
+          socket?.emit('media:state', { isSpeaking: speakingNow });
+        }
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+    } catch {
+      // ignore if AudioContext cannot start
+    }
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (ctx) {
+        try {
+          ctx.close();
+        } catch {
+          // ignore
+        }
+      }
+      setMicLevel(0);
+      if (lastSpeaking) {
+        socket?.emit('media:state', { isSpeaking: false });
+      }
+    };
+  }, [micOn, localStream, socket]);
 
   // Hydrate server ICE/TURN config once (supports corporate firewall traversal when TURN env is set)
   useEffect(() => {
@@ -119,7 +268,12 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
         });
-        await pc.setLocalDescription(offer);
+        const tunedOffer = {
+          type: offer.type,
+          sdp: enhanceOpusSdp(offer.sdp),
+        };
+        await pc.setLocalDescription(tunedOffer);
+        applyAudioSenderBitrate(pc);
         socket.emit('webrtc:offer', { targetSocketId, offer: pc.localDescription });
       } catch {
         // ignore transient signaling glare
@@ -142,6 +296,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
             pc.addTrack(track, localStreamRef.current);
           }
         }
+        applyAudioSenderBitrate(pc);
       }
 
       pc.onicecandidate = (e) => {
@@ -168,8 +323,11 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         trackMap.set(track.id, track);
 
         const refresh = () => rebuildRemoteStream(targetSocketId);
-        track.onunmute = refresh;
-        track.onmute = refresh;
+        // Only rebuild stream on video mute/unmute; avoid interrupting audio buffer on jitter mute events
+        if (track.kind === 'video') {
+          track.onunmute = refresh;
+          track.onmute = refresh;
+        }
         track.onended = () => {
           trackMap.delete(track.id);
           refresh();
@@ -322,7 +480,12 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         }
 
         const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+        const tunedAnswer = {
+          type: answer.type,
+          sdp: enhanceOpusSdp(answer.sdp),
+        };
+        await pc.setLocalDescription(tunedAnswer);
+        applyAudioSenderBitrate(pc);
         socket.emit('webrtc:answer', { targetSocketId: fromSocketId, answer: pc.localDescription });
       } catch {
         // ignore transient negotiation errors
@@ -408,8 +571,22 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         onToast?.('目前瀏覽器不支援存取麥克風或鏡頭（需使用 localhost 或 HTTPS）。', 'error');
         return null;
       }
+      const audioConstraint =
+        audio === true ? buildAudioConstraints(selectedMicIdRef.current) : audio;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio, video });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video,
+        });
+        if (audio) {
+          const activeTrack = stream.getAudioTracks()[0];
+          const actualDeviceId = activeTrack?.getSettings?.()?.deviceId;
+          if (actualDeviceId) {
+            selectedMicIdRef.current = actualDeviceId;
+            setSelectedMicId(actualDeviceId);
+          }
+          refreshAudioDevices();
+        }
         const existing = localStreamRef.current;
         if (existing) {
           for (const track of stream.getTracks()) {
@@ -439,7 +616,21 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         return null;
       }
     },
-    [onToast, syncTracksToPeers, connectStreamToMixer],
+    [onToast, syncTracksToPeers, connectStreamToMixer, refreshAudioDevices],
+  );
+
+  const selectMicDevice = useCallback(
+    async (deviceId) => {
+      selectedMicIdRef.current = deviceId || '';
+      setSelectedMicId(deviceId || '');
+      if (micOn) {
+        const stream = await ensureLocalMedia({ audio: true, video: false });
+        if (stream) {
+          onToast?.('已切換麥克風輸入裝置。', 'success');
+        }
+      }
+    },
+    [micOn, ensureLocalMedia, onToast],
   );
 
   const toggleMic = useCallback(async () => {
@@ -711,6 +902,10 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     screenOn,
     isRecording,
     recordingSeconds,
+    audioInputs,
+    selectedMicId,
+    selectMicDevice,
+    micLevel,
     toggleMic,
     toggleCam,
     toggleScreenShare,
