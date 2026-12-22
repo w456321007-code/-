@@ -179,7 +179,7 @@ export default function MeetingRoom({ session, onLeave }) {
     setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, type === 'error' ? 7500 : 4200);
   }, []);
 
   const webrtc = useWebRTC({

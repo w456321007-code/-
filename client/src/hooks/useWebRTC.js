@@ -15,13 +15,13 @@ function buildAudioConstraints(deviceId = '') {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
-    channelCount: 1,
-    sampleRate: 48000,
+    channelCount: { ideal: 1 },
     ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
   };
 }
 
 // Tune Opus SDP for crisp speech clarity + packet-loss resilience (in-band FEC + 64kbps voice)
+// Note: only append valid Opus fmtp parameters (never non-standard ptime inside a=fmtp)
 function enhanceOpusSdp(sdp) {
   if (!sdp || typeof sdp !== 'string') return sdp;
   const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
@@ -33,7 +33,6 @@ function enhanceOpusSdp(sdp) {
       let next = line;
       if (!/useinbandfec=/i.test(next)) next += ';useinbandfec=1';
       if (!/maxaveragebitrate=/i.test(next)) next += ';maxaveragebitrate=64000';
-      if (!/ptime=/i.test(next)) next += ';ptime=20';
       return next;
     });
   }
@@ -41,6 +40,39 @@ function enhanceOpusSdp(sdp) {
     new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000[^\\r\\n]*)`, 'i'),
     `$1\r\na=fmtp:${pt} minptime=10;useinbandfec=1;maxaveragebitrate=64000`,
   );
+}
+
+// Safari / Firefox can reject SDP munging with InvalidModificationError — fall back cleanly to raw SDP
+async function safeSetLocalDescription(pc, desc) {
+  try {
+    const tuned = { type: desc.type, sdp: enhanceOpusSdp(desc.sdp) };
+    await pc.setLocalDescription(tuned);
+  } catch {
+    await pc.setLocalDescription(desc);
+  }
+}
+
+function describeMediaError(err, isVideo) {
+  const kind = isVideo ? '鏡頭' : '麥克風';
+  const name = err?.name || '';
+  const ua = navigator.userAgent || '';
+  const isInApp = /Line\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
+  if (isInApp) {
+    return `偵測到您正在使用 LINE／社群 App 內建瀏覽器，常會封鎖${kind}。請點右上角改用「Safari」或「Chrome」開啟此連結。`;
+  }
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return `${kind}權限被封鎖：請點擊網址列左側的權限圖示允許使用${kind}，並確認手機／電腦系統隱私權未關閉瀏覽器權限。`;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return `找不到可用的${kind}裝置：請確認耳機或麥克風已正確連接，並在系統音效設定中啟用。`;
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return `${kind}正被其他軟體佔用（如 LINE／Teams／Zoom）或裝置無回應，請先關閉其他通話程式後重試。`;
+  }
+  if (name === 'OverconstrainedError') {
+    return `${kind}裝置設定不相容，請嘗試於「聲音 %」選單切換為「系統預設麥克風」後重試。`;
+  }
+  return `無法開啟${kind}：請檢查瀏覽器權限或裝置連線（${name || err?.message || '未知錯誤'}）。`;
 }
 
 function applyAudioSenderBitrate(pc) {
@@ -384,11 +416,7 @@ export function useWebRTC({
         if (pc.signalingState !== 'stable' || peersRef.current.get(targetSocketId) !== pc) {
           return;
         }
-        const tunedOffer = {
-          type: offer.type,
-          sdp: enhanceOpusSdp(offer.sdp),
-        };
-        await pc.setLocalDescription(tunedOffer);
+        await safeSetLocalDescription(pc, offer);
         applyAudioSenderBitrate(pc);
         socket.emit('webrtc:offer', { targetSocketId, offer: pc.localDescription });
       } catch {
@@ -738,7 +766,15 @@ export function useWebRTC({
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         await flushPendingCandidates(fromSocketId, pc);
 
-        // Make sure our own active local tracks are attached before answering
+        // Make sure our own active local tracks are attached before answering,
+        // and never leave an audio/video transceiver stuck in 'inactive' when receiving remote media
+        if (pc.getTransceivers) {
+          for (const trans of pc.getTransceivers()) {
+            if (trans.direction === 'inactive') {
+              trans.direction = 'recvonly';
+            }
+          }
+        }
         if (localStreamRef.current) {
           const senders = pc.getSenders();
           for (const track of localStreamRef.current.getTracks()) {
@@ -758,11 +794,7 @@ export function useWebRTC({
         }
 
         const answer = await pc.createAnswer();
-        const tunedAnswer = {
-          type: answer.type,
-          sdp: enhanceOpusSdp(answer.sdp),
-        };
-        await pc.setLocalDescription(tunedAnswer);
+        await safeSetLocalDescription(pc, answer);
         applyAudioSenderBitrate(pc);
         socket.emit('webrtc:answer', { targetSocketId: fromSocketId, answer: pc.localDescription });
 
@@ -864,18 +896,56 @@ export function useWebRTC({
   const ensureLocalMedia = useCallback(
     async ({ audio, video }) => {
       if (!navigator.mediaDevices?.getUserMedia) {
-        onToast?.('目前瀏覽器不支援存取麥克風或鏡頭（需使用 localhost 或 HTTPS）。', 'error');
+        const ua = navigator.userAgent || '';
+        const isInApp = /Line\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
+        onToast?.(
+          isInApp
+            ? 'LINE／社群 App 內建瀏覽器不支援麥克風通話，請點右上角改用「Safari」或「Chrome」開啟此連結。'
+            : '目前瀏覽器不支援存取麥克風或鏡頭（請改用新版 Chrome／Safari／Edge 並確認網址為 HTTPS）。',
+          'error',
+        );
         return null;
       }
-      const audioConstraint =
-        audio === true ? buildAudioConstraints(selectedMicIdRef.current) : audio;
+
+      const acquireStream = async () => {
+        if (audio !== true) {
+          return navigator.mediaDevices.getUserMedia({ audio, video });
+        }
+        const preferred = buildAudioConstraints(selectedMicIdRef.current);
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: preferred, video });
+        } catch (firstErr) {
+          // Do not retry if user explicitly denied permission
+          if (firstErr?.name === 'NotAllowedError' || firstErr?.name === 'PermissionDeniedError') {
+            throw firstErr;
+          }
+          // Stage 2: drop stale deviceId and retry system default mic with echo/noise cancellation
+          if (selectedMicIdRef.current) {
+            selectedMicIdRef.current = '';
+            setSelectedMicId('');
+            try {
+              return await navigator.mediaDevices.getUserMedia({
+                audio: buildAudioConstraints(''),
+                video,
+              });
+            } catch (secondErr) {
+              if (secondErr?.name === 'NotAllowedError' || secondErr?.name === 'PermissionDeniedError') {
+                throw secondErr;
+              }
+            }
+          }
+          // Stage 3: bare { audio: true } fallback for Bluetooth headsets / older Safari / USB mics
+          return navigator.mediaDevices.getUserMedia({ audio: true, video });
+        }
+      };
+
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: audioConstraint,
-          video,
-        });
+        const stream = await acquireStream();
         if (audio) {
           const activeTrack = stream.getAudioTracks()[0];
+          if (activeTrack) {
+            activeTrack.enabled = true;
+          }
           const actualDeviceId = activeTrack?.getSettings?.()?.deviceId;
           if (actualDeviceId) {
             selectedMicIdRef.current = actualDeviceId;
@@ -924,10 +994,7 @@ export function useWebRTC({
         connectStreamToMixer(stream);
         return stream;
       } catch (err) {
-        onToast?.(
-          `無法開啟${video ? '鏡頭' : '麥克風'}：請檢查瀏覽器權限或裝置連線（${err.name}）。`,
-          'error',
-        );
+        onToast?.(describeMediaError(err, Boolean(video)), 'error');
         return null;
       }
     },
