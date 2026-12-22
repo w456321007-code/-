@@ -256,9 +256,19 @@ async function resolveRtcConfig() {
     return { iceServers: [...servers, ...cachedDynamicTurn.servers], hasTurn: true };
   }
 
-  // Optional: Cloudflare Calls free-tier TURN API (1,000 GB/mo free)
-  const cfTokenId = String(process.env.CLOUDFLARE_TURN_TOKEN_ID || '').trim();
-  const cfApiToken = String(process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+  // Optional: Cloudflare Realtime (Calls) free-tier TURN API (1,000 GB/mo free)
+  const cfTokenId = String(
+    process.env.CLOUDFLARE_TURN_TOKEN_ID ||
+      process.env.TURN_KEY_ID ||
+      process.env.CLOUDFLARE_TURN_KEY_ID ||
+      '',
+  ).trim();
+  const cfApiToken = String(
+    process.env.CLOUDFLARE_TURN_API_TOKEN ||
+      process.env.TURN_KEY_API_TOKEN ||
+      process.env.CLOUDFLARE_TURN_SECRET ||
+      '',
+  ).trim();
   if (cfTokenId && cfApiToken) {
     try {
       const resp = await fetch(
@@ -356,9 +366,20 @@ function getServerEnvKeys() {
 }
 
 app.get('/api/health', (_req, res) => {
+  const cfConfigured = Boolean(
+    (process.env.CLOUDFLARE_TURN_TOKEN_ID ||
+      process.env.TURN_KEY_ID ||
+      process.env.CLOUDFLARE_TURN_KEY_ID) &&
+      (process.env.CLOUDFLARE_TURN_API_TOKEN ||
+        process.env.TURN_KEY_API_TOKEN ||
+        process.env.CLOUDFLARE_TURN_SECRET),
+  );
   res.json({
     ok: true,
     uptimeSec: Math.round(process.uptime()),
+    turnConfigured: Boolean(
+      cfConfigured || process.env.TURN_URLS || process.env.METERED_TURN_API_URL,
+    ),
     serverEnvKeys: getServerEnvKeys(),
   });
 });
