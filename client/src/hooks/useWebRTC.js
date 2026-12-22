@@ -60,19 +60,33 @@ function applyAudioSenderBitrate(pc) {
   }
 }
 
-export function useWebRTC({ socket, roomCode, token, participants = [], onToast }) {
+export function useWebRTC({
+  socket,
+  roomCode,
+  token,
+  participants = [],
+  rtcConfig = null,
+  onToast,
+}) {
   const [localStream, setLocalStream] = useState(null);
   const [micOn, setMicOn] = useState(false);
   const [camOn, setCamOn] = useState(false);
   const [screenOn, setScreenOn] = useState(false);
   const [remoteStreams, setRemoteStreams] = useState({});
+  const [peerStates, setPeerStates] = useState({}); // { [socketId]: 'connecting' | 'connected' | 'reconnecting' | 'failed' }
+  const [hasTurn, setHasTurn] = useState(Boolean(rtcConfig?.hasTurn));
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [audioInputs, setAudioInputs] = useState([]);
   const [selectedMicId, setSelectedMicId] = useState('');
   const [micLevel, setMicLevel] = useState(0);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
-  const rtcConfigRef = useRef(DEFAULT_ICE_SERVERS);
+  const rtcConfigRef = useRef(
+    Array.isArray(rtcConfig?.iceServers) && rtcConfig.iceServers.length > 0
+      ? { iceServers: rtcConfig.iceServers }
+      : DEFAULT_ICE_SERVERS,
+  );
   const localStreamRef = useRef(null);
   const selectedMicIdRef = useRef('');
   const participantsRef = useRef(participants);
@@ -80,6 +94,18 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const pendingCandidatesRef = useRef(new Map());
   const remoteTracksRef = useRef(new Map()); // Map<socketId, Map<trackId, MediaStreamTrack>>
   const remoteStreamsRef = useRef(new Map());
+
+  // Perfect Negotiation & auto-recovery tracking refs
+  const makingOfferPeersRef = useRef(new Set());
+  const pendingOfferPeersRef = useRef(new Map()); // Map<socketId, { iceRestart?: boolean }>
+  const iceRestartTimersRef = useRef(new Map()); // Map<socketId, timerId>
+  const iceRestartAttemptsRef = useRef(new Map()); // Map<socketId, number>
+  const lastSocketIdRef = useRef('');
+  const micOnRef = useRef(false);
+  const camOnRef = useRef(false);
+  const screenOnRef = useRef(false);
+  const isRecordingRef = useRef(false);
+  const expectedStopTracksRef = useRef(new WeakSet());
 
   // Audio mixing & MediaRecorder refs
   const audioCtxRef = useRef(null);
@@ -89,6 +115,27 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   const recordedChunksRef = useRef([]);
   const recordStartRef = useRef(0);
   const recordTimerRef = useRef(null);
+
+  useEffect(() => {
+    micOnRef.current = micOn;
+  }, [micOn]);
+  useEffect(() => {
+    camOnRef.current = camOn;
+  }, [camOn]);
+  useEffect(() => {
+    screenOnRef.current = screenOn;
+  }, [screenOn]);
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  // Apply rtcConfig provided directly by room state immediately
+  useEffect(() => {
+    if (Array.isArray(rtcConfig?.iceServers) && rtcConfig.iceServers.length > 0) {
+      rtcConfigRef.current = { iceServers: rtcConfig.iceServers };
+      setHasTurn(Boolean(rtcConfig.hasTurn));
+    }
+  }, [rtcConfig]);
 
   const refreshAudioDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -185,14 +232,15 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     };
   }, [micOn, localStream, socket]);
 
-  // Hydrate server ICE/TURN config once (supports corporate firewall traversal when TURN env is set)
+  // Fallback hydrate server ICE/TURN config if not yet received via room state
   useEffect(() => {
-    if (!token) return;
+    if (!token) return undefined;
     let cancelled = false;
     fetchRtcConfig(token)
       .then((cfg) => {
         if (!cancelled && Array.isArray(cfg?.iceServers) && cfg.iceServers.length > 0) {
           rtcConfigRef.current = { iceServers: cfg.iceServers };
+          setHasTurn(Boolean(cfg.hasTurn));
         }
       })
       .catch(() => {});
@@ -204,6 +252,64 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   useEffect(() => {
     participantsRef.current = participants;
   }, [participants]);
+
+  const clearPeerTimer = useCallback((targetSocketId) => {
+    const t = iceRestartTimersRef.current.get(targetSocketId);
+    if (t) {
+      clearTimeout(t);
+      iceRestartTimersRef.current.delete(targetSocketId);
+    }
+  }, []);
+
+  const updatePeerState = useCallback((targetSocketId, nextState) => {
+    setPeerStates((prev) => {
+      if (nextState === null) {
+        if (!(targetSocketId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[targetSocketId];
+        return copy;
+      }
+      if (prev[targetSocketId] === nextState) return prev;
+      return { ...prev, [targetSocketId]: nextState };
+    });
+  }, []);
+
+  const teardownPeer = useCallback(
+    (targetSocketId, { clearAttempts = true } = {}) => {
+      clearPeerTimer(targetSocketId);
+      makingOfferPeersRef.current.delete(targetSocketId);
+      pendingOfferPeersRef.current.delete(targetSocketId);
+      if (clearAttempts) {
+        iceRestartAttemptsRef.current.delete(targetSocketId);
+      }
+      const pc = peersRef.current.get(targetSocketId);
+      if (pc) {
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
+        try {
+          pc.close();
+        } catch {
+          // ignore
+        }
+        peersRef.current.delete(targetSocketId);
+      }
+      pendingCandidatesRef.current.delete(targetSocketId);
+      remoteTracksRef.current.delete(targetSocketId);
+      remoteStreamsRef.current.delete(targetSocketId);
+      setRemoteStreams((prev) => {
+        if (!(targetSocketId in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetSocketId];
+        return next;
+      });
+      if (clearAttempts) {
+        updatePeerState(targetSocketId, null);
+      }
+    },
+    [clearPeerTimer, updatePeerState],
+  );
 
   const connectStreamToMixer = useCallback((stream) => {
     if (!audioCtxRef.current || !mixDestRef.current || !stream) return;
@@ -258,16 +364,26 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   }, []);
 
   const sendOfferToPeer = useCallback(
-    async (targetSocketId, pc) => {
-      if (!socket || !pc) return;
+    async (targetSocketId, pc, { iceRestart = false } = {}) => {
+      if (!socket?.connected || !pc || pc.connectionState === 'closed') return;
+      if (makingOfferPeersRef.current.has(targetSocketId) || pc.signalingState !== 'stable') {
+        const prev = pendingOfferPeersRef.current.get(targetSocketId) || {};
+        pendingOfferPeersRef.current.set(targetSocketId, {
+          iceRestart: Boolean(prev.iceRestart || iceRestart),
+        });
+        return;
+      }
+      makingOfferPeersRef.current.add(targetSocketId);
       try {
-        if (pc.signalingState !== 'stable') {
-          return;
-        }
         const offer = await pc.createOffer({
           offerToReceiveAudio: true,
           offerToReceiveVideo: true,
+          ...(iceRestart ? { iceRestart: true } : {}),
         });
+        // Check again in case peer closed or rolled back while awaiting createOffer
+        if (pc.signalingState !== 'stable' || peersRef.current.get(targetSocketId) !== pc) {
+          return;
+        }
         const tunedOffer = {
           type: offer.type,
           sdp: enhanceOpusSdp(offer.sdp),
@@ -277,10 +393,29 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         socket.emit('webrtc:offer', { targetSocketId, offer: pc.localDescription });
       } catch {
         // ignore transient signaling glare
+      } finally {
+        makingOfferPeersRef.current.delete(targetSocketId);
       }
     },
     [socket],
   );
+
+  const flushPendingOffer = useCallback(
+    (targetSocketId) => {
+      const pending = pendingOfferPeersRef.current.get(targetSocketId);
+      if (!pending) return;
+      const pc = peersRef.current.get(targetSocketId);
+      if (!pc || pc.signalingState !== 'stable' || makingOfferPeersRef.current.has(targetSocketId)) {
+        return;
+      }
+      pendingOfferPeersRef.current.delete(targetSocketId);
+      sendOfferToPeer(targetSocketId, pc, pending);
+    },
+    [sendOfferToPeer],
+  );
+
+  // Ref indirection so createPeerConnection can trigger hardResetPeer cleanly
+  const hardResetPeerRef = useRef(null);
 
   const createPeerConnection = useCallback(
     (targetSocketId) => {
@@ -288,6 +423,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         return peersRef.current.get(targetSocketId);
       }
       const pc = new RTCPeerConnection(rtcConfigRef.current);
+      updatePeerState(targetSocketId, 'connecting');
 
       // Attach any existing local audio/video tracks immediately
       if (localStreamRef.current) {
@@ -344,25 +480,137 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         refresh();
       };
 
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          peersRef.current.delete(targetSocketId);
-          pendingCandidatesRef.current.delete(targetSocketId);
-          remoteTracksRef.current.delete(targetSocketId);
-          remoteStreamsRef.current.delete(targetSocketId);
-          setRemoteStreams((prev) => {
-            const next = { ...prev };
-            delete next[targetSocketId];
-            return next;
-          });
+      const evaluateRecovery = () => {
+        if (peersRef.current.get(targetSocketId) !== pc) return;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+
+        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+          clearPeerTimer(targetSocketId);
+          iceRestartAttemptsRef.current.set(targetSocketId, 0);
+          updatePeerState(targetSocketId, 'connected');
+          return;
+        }
+
+        if (ice === 'disconnected' || conn === 'disconnected') {
+          updatePeerState(targetSocketId, 'reconnecting');
+          if (!iceRestartTimersRef.current.has(targetSocketId)) {
+            const timer = window.setTimeout(() => {
+              iceRestartTimersRef.current.delete(targetSocketId);
+              if (peersRef.current.get(targetSocketId) !== pc) return;
+              if (
+                pc.iceConnectionState === 'disconnected' ||
+                pc.iceConnectionState === 'failed' ||
+                pc.connectionState === 'disconnected'
+              ) {
+                const attempts = (iceRestartAttemptsRef.current.get(targetSocketId) || 0) + 1;
+                iceRestartAttemptsRef.current.set(targetSocketId, attempts);
+                if (attempts <= 2) {
+                  sendOfferToPeer(targetSocketId, pc, { iceRestart: true });
+                } else if (attempts === 3) {
+                  hardResetPeerRef.current?.(targetSocketId, true);
+                } else {
+                  updatePeerState(targetSocketId, 'failed');
+                }
+              }
+            }, 2500);
+            iceRestartTimersRef.current.set(targetSocketId, timer);
+          }
+          return;
+        }
+
+        if (ice === 'failed' || conn === 'failed') {
+          clearPeerTimer(targetSocketId);
+          const stillInRoom = (participantsRef.current || []).some(
+            (p) => p.socketId === targetSocketId,
+          );
+          if (!stillInRoom) {
+            teardownPeer(targetSocketId);
+            return;
+          }
+          const attempts = (iceRestartAttemptsRef.current.get(targetSocketId) || 0) + 1;
+          iceRestartAttemptsRef.current.set(targetSocketId, attempts);
+          if (attempts <= 2) {
+            updatePeerState(targetSocketId, 'reconnecting');
+            const timer = window.setTimeout(() => {
+              iceRestartTimersRef.current.delete(targetSocketId);
+              if (peersRef.current.get(targetSocketId) !== pc) return;
+              sendOfferToPeer(targetSocketId, pc, { iceRestart: true });
+            }, attempts * 900);
+            iceRestartTimersRef.current.set(targetSocketId, timer);
+          } else if (attempts === 3) {
+            updatePeerState(targetSocketId, 'reconnecting');
+            const timer = window.setTimeout(() => {
+              iceRestartTimersRef.current.delete(targetSocketId);
+              hardResetPeerRef.current?.(targetSocketId, true);
+            }, 1200);
+            iceRestartTimersRef.current.set(targetSocketId, timer);
+          } else {
+            updatePeerState(targetSocketId, 'failed');
+          }
         }
       };
+
+      pc.oniceconnectionstatechange = evaluateRecovery;
+      pc.onconnectionstatechange = evaluateRecovery;
 
       peersRef.current.set(targetSocketId, pc);
       return pc;
     },
-    [socket, rebuildRemoteStream],
+    [socket, rebuildRemoteStream, clearPeerTimer, updatePeerState, sendOfferToPeer, teardownPeer],
   );
+
+  const hardResetPeer = useCallback(
+    (targetSocketId, initiateOffer = true) => {
+      if (!socket?.connected || !targetSocketId || targetSocketId === socket.id) return;
+      const stillInRoom = (participantsRef.current || []).some(
+        (p) => p.socketId === targetSocketId,
+      );
+      if (!stillInRoom) {
+        teardownPeer(targetSocketId);
+        return;
+      }
+      teardownPeer(targetSocketId, { clearAttempts: false });
+      updatePeerState(targetSocketId, 'reconnecting');
+      socket.emit('webrtc:reset-peer', { targetSocketId });
+      if (initiateOffer) {
+        const freshPc = createPeerConnection(targetSocketId);
+        window.setTimeout(() => {
+          if (peersRef.current.get(targetSocketId) === freshPc) {
+            sendOfferToPeer(targetSocketId, freshPc);
+          }
+        }, 180);
+      }
+    },
+    [socket, teardownPeer, updatePeerState, createPeerConnection, sendOfferToPeer],
+  );
+
+  hardResetPeerRef.current = hardResetPeer;
+
+  const reconnectPeer = useCallback(
+    (targetSocketId) => {
+      if (!targetSocketId) return;
+      iceRestartAttemptsRef.current.set(targetSocketId, 0);
+      hardResetPeer(targetSocketId, true);
+    },
+    [hardResetPeer],
+  );
+
+  const reconnectAllPeers = useCallback(() => {
+    if (!socket?.connected) return;
+    const remoteList = (participantsRef.current || []).filter(
+      (p) => p.socketId && p.socketId !== socket.id,
+    );
+    for (const p of remoteList) {
+      iceRestartAttemptsRef.current.set(p.socketId, 0);
+      hardResetPeer(p.socketId, true);
+    }
+    if (remoteList.length > 0) {
+      onToast?.(`正在重新建立與 ${remoteList.length} 位與會者的語音／視訊連線...`, 'info');
+    } else {
+      onToast?.('目前房間內尚無其他與會者需要重連。');
+    }
+  }, [socket, hardResetPeer, onToast]);
 
   const syncTracksToPeers = useCallback(
     async (stream) => {
@@ -379,6 +627,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       const videoTrack = stream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
 
       for (const [targetSocketId, pc] of peersRef.current.entries()) {
+        if (pc.connectionState === 'closed') continue;
         let needsOffer = false;
 
         for (const [kind, track] of [
@@ -423,7 +672,13 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
 
   // Ensure peer connections are established with all participants deterministically
   useEffect(() => {
-    if (!socket?.id || !participants?.length) return;
+    if (!socket?.connected || !socket?.id || !participants?.length) return;
+    const activeIds = new Set(participants.map((p) => p.socketId).filter(Boolean));
+    for (const existingId of Array.from(peersRef.current.keys())) {
+      if (!activeIds.has(existingId)) {
+        teardownPeer(existingId);
+      }
+    }
     for (const p of participants) {
       if (!p.socketId || p.socketId === socket.id) continue;
       if (!peersRef.current.has(p.socketId) && socket.id < p.socketId) {
@@ -431,11 +686,32 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         sendOfferToPeer(p.socketId, pc);
       }
     }
-  }, [socket, participants, createPeerConnection, sendOfferToPeer]);
+  }, [socket, participants, reconnectEpoch, createPeerConnection, sendOfferToPeer, teardownPeer]);
 
-  // Socket signaling handlers
+  // Socket signaling & reconnect recovery handlers
   useEffect(() => {
-    if (!socket) return;
+    if (!socket) return undefined;
+
+    const handleSocketConnect = () => {
+      const prevId = lastSocketIdRef.current;
+      const nextId = socket.id || '';
+      lastSocketIdRef.current = nextId;
+
+      if (prevId && prevId !== nextId) {
+        // Tear down stale PeerConnections from before reconnect so fresh links rebuild cleanly
+        for (const targetId of Array.from(peersRef.current.keys())) {
+          teardownPeer(targetId);
+        }
+        // Re-sync our current media status so server & peers know our mic/cam/screen are still on
+        socket.emit('media:state', {
+          micOn: micOnRef.current,
+          camOn: camOnRef.current,
+          screenOn: screenOnRef.current,
+          isRecording: isRecordingRef.current,
+        });
+        setReconnectEpoch((n) => n + 1);
+      }
+    };
 
     const handlePeerJoined = async (participant) => {
       if (!participant?.socketId || participant.socketId === socket.id) return;
@@ -448,11 +724,13 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     };
 
     const handleOffer = async ({ fromSocketId, offer }) => {
+      if (!fromSocketId || !offer) return;
       const pc = createPeerConnection(fromSocketId);
       try {
-        // Handle WebRTC offer glare cleanly (polite peer rolls back local offer)
         const isPolite = socket.id > fromSocketId;
-        if (pc.signalingState !== 'stable') {
+        const offerCollision =
+          makingOfferPeersRef.current.has(fromSocketId) || pc.signalingState !== 'stable';
+        if (offerCollision) {
           if (!isPolite) return;
           await pc.setLocalDescription({ type: 'rollback' });
         }
@@ -487,6 +765,9 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         await pc.setLocalDescription(tunedAnswer);
         applyAudioSenderBitrate(pc);
         socket.emit('webrtc:answer', { targetSocketId: fromSocketId, answer: pc.localDescription });
+
+        // Flush any local track changes that were queued while answering
+        flushPendingOffer(fromSocketId);
       } catch {
         // ignore transient negotiation errors
       }
@@ -499,6 +780,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         if (pc.signalingState === 'have-local-offer') {
           await pc.setRemoteDescription(new RTCSessionDescription(answer));
           await flushPendingCandidates(fromSocketId, pc);
+          flushPendingOffer(fromSocketId);
         }
       } catch {
         // ignore
@@ -522,20 +804,15 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       }
     };
 
+    const handleResetPeer = ({ fromSocketId }) => {
+      if (!fromSocketId) return;
+      // Cleanly drop our side so incoming fresh offer builds a clean RTCPeerConnection
+      teardownPeer(fromSocketId, { clearAttempts: false });
+      updatePeerState(fromSocketId, 'reconnecting');
+    };
+
     const handlePeerLeft = ({ socketId }) => {
-      const pc = peersRef.current.get(socketId);
-      if (pc) {
-        pc.close();
-        peersRef.current.delete(socketId);
-      }
-      pendingCandidatesRef.current.delete(socketId);
-      remoteTracksRef.current.delete(socketId);
-      remoteStreamsRef.current.delete(socketId);
-      setRemoteStreams((prev) => {
-        const next = { ...prev };
-        delete next[socketId];
-        return next;
-      });
+      teardownPeer(socketId);
     };
 
     const handleForceMute = ({ by }) => {
@@ -548,22 +825,41 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       onToast?.(`主持人 ${by || ''} 已將您的麥克風靜音。`, 'info');
     };
 
+    if (socket.connected && socket.id) {
+      lastSocketIdRef.current = socket.id;
+    }
+
+    socket.on('connect', handleSocketConnect);
     socket.on('peer:joined', handlePeerJoined);
     socket.on('webrtc:offer', handleOffer);
     socket.on('webrtc:answer', handleAnswer);
     socket.on('webrtc:ice-candidate', handleIceCandidate);
+    socket.on('webrtc:reset-peer', handleResetPeer);
     socket.on('peer:left', handlePeerLeft);
     socket.on('media:force-mute', handleForceMute);
 
     return () => {
+      socket.off('connect', handleSocketConnect);
       socket.off('peer:joined', handlePeerJoined);
       socket.off('webrtc:offer', handleOffer);
       socket.off('webrtc:answer', handleAnswer);
       socket.off('webrtc:ice-candidate', handleIceCandidate);
+      socket.off('webrtc:reset-peer', handleResetPeer);
       socket.off('peer:left', handlePeerLeft);
       socket.off('media:force-mute', handleForceMute);
     };
-  }, [socket, createPeerConnection, sendOfferToPeer, flushPendingCandidates, onToast]);
+  }, [
+    socket,
+    createPeerConnection,
+    sendOfferToPeer,
+    flushPendingCandidates,
+    flushPendingOffer,
+    teardownPeer,
+    updatePeerState,
+    onToast,
+  ]);
+
+  const ensureLocalMediaRef = useRef(null);
 
   const ensureLocalMedia = useCallback(
     async ({ audio, video }) => {
@@ -585,12 +881,31 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
             selectedMicIdRef.current = actualDeviceId;
             setSelectedMicId(actualDeviceId);
           }
+          if (activeTrack) {
+            // Auto-recover if Bluetooth headset / OS audio device disconnects unexpectedly
+            activeTrack.onended = async () => {
+              if (expectedStopTracksRef.current.has(activeTrack)) return;
+              if (!micOnRef.current) return;
+              selectedMicIdRef.current = '';
+              setSelectedMicId('');
+              const recovered = await ensureLocalMediaRef.current?.({ audio: true, video: false });
+              if (recovered) {
+                onToast?.('偵測到麥克風裝置切換，已自動恢復收音。', 'info');
+              } else {
+                setMicOn(false);
+                socket?.emit('media:state', { micOn: false });
+                onToast?.('麥克風裝置已中斷，請重新點擊開啟麥克風。', 'error');
+              }
+            };
+          }
           refreshAudioDevices();
         }
         const existing = localStreamRef.current;
         if (existing) {
           for (const track of stream.getTracks()) {
             for (const old of existing.getTracks().filter((t) => t.kind === track.kind)) {
+              expectedStopTracksRef.current.add(old);
+              old.onended = null;
               old.stop();
               existing.removeTrack(old);
             }
@@ -616,8 +931,10 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
         return null;
       }
     },
-    [onToast, syncTracksToPeers, connectStreamToMixer, refreshAudioDevices],
+    [socket, onToast, syncTracksToPeers, connectStreamToMixer, refreshAudioDevices],
   );
+
+  ensureLocalMediaRef.current = ensureLocalMedia;
 
   const selectMicDevice = useCallback(
     async (deviceId) => {
@@ -657,6 +974,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     if (!existing) return;
     const videoTracks = existing.getVideoTracks();
     for (const vt of videoTracks) {
+      expectedStopTracksRef.current.add(vt);
       vt.onended = null;
       vt.stop();
       existing.removeTrack(vt);
@@ -713,6 +1031,7 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
       let nextStream;
       if (existing) {
         for (const old of existing.getVideoTracks()) {
+          expectedStopTracksRef.current.add(old);
           old.onended = null;
           old.stop();
           existing.removeTrack(old);
@@ -882,14 +1201,45 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
     return () => {
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
       }
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+        mixDestRef.current = null;
+      }
+      for (const timer of iceRestartTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      iceRestartTimersRef.current.clear();
+      makingOfferPeersRef.current.clear();
+      pendingOfferPeersRef.current.clear();
+      iceRestartAttemptsRef.current.clear();
+      pendingCandidatesRef.current.clear();
+      remoteTracksRef.current.clear();
+      remoteStreamsRef.current.clear();
       for (const pc of peersRef.current.values()) {
-        pc.close();
+        pc.onicecandidate = null;
+        pc.ontrack = null;
+        pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
+        try {
+          pc.close();
+        } catch {
+          // ignore
+        }
       }
       peersRef.current.clear();
       if (localStreamRef.current) {
-        for (const t of localStreamRef.current.getTracks()) t.stop();
+        for (const t of localStreamRef.current.getTracks()) {
+          expectedStopTracksRef.current.add(t);
+          t.onended = null;
+          t.stop();
+        }
       }
     };
   }, []);
@@ -897,6 +1247,10 @@ export function useWebRTC({ socket, roomCode, token, participants = [], onToast 
   return {
     localStream,
     remoteStreams,
+    peerStates,
+    hasTurn,
+    reconnectPeer,
+    reconnectAllPeers,
     micOn,
     camOn,
     screenOn,

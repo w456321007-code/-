@@ -78,7 +78,16 @@ const io = new Server(httpServer, {
     origin: true,
     credentials: true,
   },
+  pingInterval: 15000,
+  pingTimeout: 25000,
   maxHttpBufferSize: 10e6,
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[DocMeet Server] Unhandled promise rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[DocMeet Server] Uncaught exception:', err);
 });
 
 app.use(cors({ origin: true, credentials: true }));
@@ -216,7 +225,7 @@ function verifyHostKey(provided, stored) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function buildIceServers() {
+function buildBaseIceServers() {
   const servers = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -234,6 +243,71 @@ function buildIceServers() {
     servers.push(turnEntry);
   }
   return servers;
+}
+
+let cachedDynamicTurn = { expiresAt: 0, servers: [] };
+
+async function resolveRtcConfig() {
+  const servers = buildBaseIceServers();
+  let hasTurn = Boolean(process.env.TURN_URLS);
+
+  const now = Date.now();
+  if (cachedDynamicTurn.expiresAt > now && cachedDynamicTurn.servers.length > 0) {
+    return { iceServers: [...servers, ...cachedDynamicTurn.servers], hasTurn: true };
+  }
+
+  // Optional: Cloudflare Calls free-tier TURN API (1,000 GB/mo free)
+  const cfTokenId = String(process.env.CLOUDFLARE_TURN_TOKEN_ID || '').trim();
+  const cfApiToken = String(process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+  if (cfTokenId && cfApiToken) {
+    try {
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfTokenId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 7200 }),
+          signal: AbortSignal.timeout(4000),
+        },
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        const extra = Array.isArray(data?.iceServers)
+          ? data.iceServers
+          : data?.iceServers
+            ? [data.iceServers]
+            : [];
+        if (extra.length > 0) {
+          cachedDynamicTurn = { expiresAt: now + 10 * 60 * 1000, servers: extra };
+          return { iceServers: [...servers, ...extra], hasTurn: true };
+        }
+      }
+    } catch {
+      // fall back to static servers
+    }
+  }
+
+  // Optional: Metered TURN credential endpoint
+  const meteredUrl = String(process.env.METERED_TURN_API_URL || '').trim();
+  if (meteredUrl) {
+    try {
+      const resp = await fetch(meteredUrl, { signal: AbortSignal.timeout(4000) });
+      if (resp.ok) {
+        const extra = await resp.json();
+        if (Array.isArray(extra) && extra.length > 0) {
+          cachedDynamicTurn = { expiresAt: now + 10 * 60 * 1000, servers: extra };
+          return { iceServers: [...servers, ...extra], hasTurn: true };
+        }
+      }
+    } catch {
+      // fall back to static servers
+    }
+  }
+
+  return { iceServers: servers, hasTurn };
 }
 
 function sanitizeRoom(room) {
@@ -273,22 +347,25 @@ function getServerEnvKeys() {
     claude: Boolean(process.env.ANTHROPIC_API_KEY),
     groq: Boolean(process.env.GROQ_API_KEY),
     custom: Boolean(process.env.CUSTOM_AI_BASE_URL),
-    turn: Boolean(process.env.TURN_URLS),
+    turn: Boolean(
+      process.env.TURN_URLS ||
+        (process.env.CLOUDFLARE_TURN_TOKEN_ID && process.env.CLOUDFLARE_TURN_API_TOKEN) ||
+        process.env.METERED_TURN_API_URL,
+    ),
   };
 }
 
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
+    uptimeSec: Math.round(process.uptime()),
     serverEnvKeys: getServerEnvKeys(),
   });
 });
 
-app.get('/api/rtc-config', requireRoomAuth, (_req, res) => {
-  res.json({
-    iceServers: buildIceServers(),
-    hasTurn: Boolean(process.env.TURN_URLS),
-  });
+app.get('/api/rtc-config', requireRoomAuth, async (_req, res) => {
+  const cfg = await resolveRtcConfig();
+  res.json(cfg);
 });
 
 app.get('/api/rooms/recent', (_req, res) => {
@@ -458,12 +535,13 @@ app.post('/api/rooms/:code/join', (req, res) => {
   });
 });
 
-app.get('/api/rooms/:code/state', requireRoomAuth, (req, res) => {
+app.get('/api/rooms/:code/state', requireRoomAuth, async (req, res) => {
   const code = req.session.roomCode;
   const room = getRoomByCode(code);
   if (!room) {
     return res.status(404).json({ error: '會議室不存在。' });
   }
+  const rtcConfig = await resolveRtcConfig();
   return res.json({
     room: sanitizeRoom(room),
     me: {
@@ -482,6 +560,7 @@ app.get('/api/rooms/:code/state', requireRoomAuth, (req, res) => {
     participants: getRoomParticipants(code),
     participantsHistory: listParticipantsHistory(code),
     kickedList: req.session.role === 'host' ? getKickedList(code) : [],
+    rtcConfig,
     serverEnvKeys: getServerEnvKeys(),
   });
 });
@@ -949,6 +1028,13 @@ if (fs.existsSync(clientDistDir)) {
   });
 }
 
+// Global Express error handler so unexpected route errors return JSON instead of crashing
+app.use((err, _req, res, _next) => {
+  console.error('[DocMeet Server] Express error:', err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: '伺服器暫時發生異常，請稍後再試。' });
+});
+
 // ============================================================
 // SOCKET.IO REAL-TIME COLLABORATION & WEBRTC SIGNALING
 // ============================================================
@@ -974,10 +1060,47 @@ io.on('connection', (socket) => {
   const { roomCode, participantId, department, name, role, color } = socket.session;
   socket.join(roomCode);
 
+  // Wrap socket event handlers safely so malformed payloads never crash the server
+  const rawOn = socket.on.bind(socket);
+  socket.on = (event, listener) =>
+    rawOn(event, (...args) => {
+      try {
+        const result = listener(...args);
+        if (result && typeof result.catch === 'function') {
+          result.catch((err) => {
+            console.error(`[DocMeet Socket] Async error in ${event}:`, err);
+          });
+        }
+      } catch (err) {
+        console.error(`[DocMeet Socket] Sync error in ${event}:`, err);
+      }
+    });
+
   if (!liveRooms.has(roomCode)) {
     liveRooms.set(roomCode, new Map());
   }
   const roomMap = liveRooms.get(roomCode);
+
+  // Deduplicate ghost sockets for the same participantId (e.g. rapid Wi-Fi switch reconnect)
+  for (const [oldSocketId, existing] of Array.from(roomMap.entries())) {
+    if (existing.participantId === participantId && oldSocketId !== socket.id) {
+      roomMap.delete(oldSocketId);
+      io.to(roomCode).emit('peer:left', { socketId: oldSocketId });
+      io.to(roomCode).emit('cursor:moved', { socketId: oldSocketId, active: false });
+      io.to(roomCode).emit('laser:moved', { socketId: oldSocketId, active: false });
+      io.to(roomCode).emit('transcript:interim', { socketId: oldSocketId, text: '' });
+      const oldSock = io.sockets.sockets.get(oldSocketId);
+      if (oldSock) {
+        try {
+          oldSock.leave(roomCode);
+          oldSock.disconnect(true);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   const participantState = {
     socketId: socket.id,
     participantId,
@@ -1021,9 +1144,9 @@ io.on('connection', (socket) => {
     }
   });
 
-  // WebRTC signaling relay
-  socket.on('webrtc:offer', ({ targetSocketId, offer }) => {
-    if (!targetSocketId || !offer) return;
+  // WebRTC signaling relay (scoped to active sockets in the same room)
+  socket.on('webrtc:offer', ({ targetSocketId, offer } = {}) => {
+    if (!targetSocketId || !offer || !roomMap.has(targetSocketId)) return;
     io.to(targetSocketId).emit('webrtc:offer', {
       fromSocketId: socket.id,
       fromParticipant: roomMap.get(socket.id),
@@ -1031,19 +1154,26 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('webrtc:answer', ({ targetSocketId, answer }) => {
-    if (!targetSocketId || !answer) return;
+  socket.on('webrtc:answer', ({ targetSocketId, answer } = {}) => {
+    if (!targetSocketId || !answer || !roomMap.has(targetSocketId)) return;
     io.to(targetSocketId).emit('webrtc:answer', {
       fromSocketId: socket.id,
       answer,
     });
   });
 
-  socket.on('webrtc:ice-candidate', ({ targetSocketId, candidate }) => {
-    if (!targetSocketId || !candidate) return;
+  socket.on('webrtc:ice-candidate', ({ targetSocketId, candidate } = {}) => {
+    if (!targetSocketId || !candidate || !roomMap.has(targetSocketId)) return;
     io.to(targetSocketId).emit('webrtc:ice-candidate', {
       fromSocketId: socket.id,
       candidate,
+    });
+  });
+
+  socket.on('webrtc:reset-peer', ({ targetSocketId } = {}) => {
+    if (!targetSocketId || !roomMap.has(targetSocketId)) return;
+    io.to(targetSocketId).emit('webrtc:reset-peer', {
+      fromSocketId: socket.id,
     });
   });
 

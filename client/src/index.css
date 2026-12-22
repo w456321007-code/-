@@ -660,6 +660,27 @@ button {
   background: #0f5c5c;
   color: #ffffff;
 }
+.tile-badge-reconnecting {
+  background: rgba(217, 119, 6, 0.92);
+  color: #ffffff;
+}
+.tile-badge-failed {
+  background: rgba(196, 55, 52, 0.94);
+  color: #ffffff;
+  border: none;
+  cursor: pointer;
+}
+.tile-badge-failed:hover {
+  background: #991b1b;
+}
+.spin {
+  animation: docmeetSpin 1s linear infinite;
+}
+@keyframes docmeetSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .tile-actions {
   position: absolute;
   top: 6px;
@@ -1924,6 +1945,19 @@ button {
   background: var(--accent);
 }
 
+.reconnecting-banner {
+  flex-shrink: 0;
+  padding: 8px 16px;
+  background: #fffbeb;
+  border-bottom: 1.5px solid #f59e0b;
+  color: #92400e;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
 .audio-unlock-banner {
   flex-shrink: 0;
   padding: 9px 16px;
@@ -1950,7 +1984,7 @@ button {
   bottom: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
-  width: 280px;
+  width: 296px;
   padding: 12px 14px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -1960,6 +1994,20 @@ button {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.audio-conn-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+.audio-conn-box.warn {
+  background: var(--danger-soft);
+  border-color: #f0b8b6;
+  color: var(--danger);
 }
 .mic-level-bar {
   width: 26px;

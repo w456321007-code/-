@@ -10,6 +10,17 @@ const execFileAsync = promisify(execFile);
 export const OFFICE_PDF_CONVERT_MAX_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for 512MB RAM cloud free tier
 const CONVERT_TIMEOUT_MS = 45_000;
 
+// Clean any orphaned LibreOffice temp folders left behind by previous crashes
+try {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    if (name.startsWith('docmeet-lo-') || name.startsWith('docmeet-pdf-')) {
+      fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+    }
+  }
+} catch {
+  // ignore
+}
+
 const WORD_PPT_EXTS = new Set(['.doc', '.docx', '.ppt', '.pptx']);
 const EXCEL_EXTS = new Set(['.xlsx', '.xls', '.csv']);
 

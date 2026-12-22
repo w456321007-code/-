@@ -14,6 +14,7 @@ import {
   MonitorOff,
   MonitorUp,
   PanelRight,
+  RefreshCw,
   Settings2,
   Square,
   Trash2,
@@ -23,6 +24,7 @@ import {
   VideoOff,
   Volume2,
   VolumeX,
+  WifiOff,
 } from 'lucide-react';
 import {
   deleteRoom,
@@ -49,6 +51,8 @@ export default function MeetingRoom({ session, onLeave }) {
   const [room, setRoom] = useState(initialRoom);
   const [socket, setSocket] = useState(null);
   const [connected, setConnected] = useState(false);
+  const [showDisconnectBanner, setShowDisconnectBanner] = useState(false);
+  const [rtcConfig, setRtcConfig] = useState(null);
 
   const [participants, setParticipants] = useState([]);
   const [participantsHistory, setParticipantsHistory] = useState([]);
@@ -99,6 +103,43 @@ export default function MeetingRoom({ session, onLeave }) {
   const notesDebounceRef = useRef(null);
   const leftGuardRef = useRef(false);
   const audioMenuRef = useRef(null);
+  const hadConnectedRef = useRef(false);
+  const handRaisedRef = useRef(false);
+
+  useEffect(() => {
+    handRaisedRef.current = handRaised;
+  }, [handRaised]);
+
+  // Clean up debounced notes timer on unmount
+  useEffect(() => {
+    return () => {
+      if (notesDebounceRef.current) clearTimeout(notesDebounceRef.current);
+    };
+  }, []);
+
+  // Keep server awake while meeting is active (prevents idle sleep on cloud free tiers)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      fetch('/api/health').catch(() => {});
+    }, 4 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Show disconnect banner if initial connection takes too long (>2.5s)
+  useEffect(() => {
+    if (connected) {
+      setShowDisconnectBanner(false);
+      return undefined;
+    }
+    if (hadConnectedRef.current) {
+      setShowDisconnectBanner(true);
+      return undefined;
+    }
+    const t = window.setTimeout(() => {
+      setShowDisconnectBanner(true);
+    }, 2500);
+    return () => clearTimeout(t);
+  }, [connected]);
 
   // Auto-unlock browser audio playback on next user gesture if autoplay was blocked
   useEffect(() => {
@@ -146,6 +187,7 @@ export default function MeetingRoom({ session, onLeave }) {
     roomCode: room.code,
     token,
     participants,
+    rtcConfig,
     onToast: pushToast,
   });
 
@@ -154,12 +196,11 @@ export default function MeetingRoom({ session, onLeave }) {
     onToast: pushToast,
   });
 
-  // Hydrate full room state from REST API
-  useEffect(() => {
-    let cancelled = false;
-    fetchRoomState(initialRoom.code, token)
-      .then((data) => {
-        if (cancelled) return;
+  // Hydrate full room state from REST API (used both on initial mount and on Socket.IO reconnect)
+  const hydrateRoomState = useCallback(
+    async ({ isReconnect = false } = {}) => {
+      try {
+        const data = await fetchRoomState(initialRoom.code, token);
         setRoom(data.room);
         setDocuments(data.documents || []);
         setActiveDocumentId(data.room.activeDocumentId || data.documents?.[0]?.id || null);
@@ -182,28 +223,53 @@ export default function MeetingRoom({ session, onLeave }) {
         setParticipantsHistory(data.participantsHistory || []);
         setKickedList(data.kickedList || []);
         if (data.serverEnvKeys) setServerEnvKeys(data.serverEnvKeys);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        pushToast(err.message || '載入會議室資料失敗', 'error');
-        onLeave();
-      });
+        if (data.rtcConfig) setRtcConfig(data.rtcConfig);
+      } catch (err) {
+        if (!isReconnect) {
+          pushToast(err.message || '載入會議室資料失敗', 'error');
+          onLeave();
+        }
+      }
+    },
+    [initialRoom.code, token, onLeave, pushToast],
+  );
 
-    return () => {
-      cancelled = true;
-    };
-  }, [initialRoom.code, token, onLeave, pushToast]);
+  useEffect(() => {
+    hydrateRoomState({ isReconnect: false });
+  }, [hydrateRoomState]);
 
-  // Connect Socket.IO
+  // Connect Socket.IO with resilient automatic reconnection
   useEffect(() => {
     const s = io({
       auth: { token },
       transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 800,
+      reconnectionDelayMax: 5000,
+      timeout: 20000,
     });
     setSocket(s);
 
-    s.on('connect', () => setConnected(true));
-    s.on('disconnect', () => setConnected(false));
+    s.on('connect', () => {
+      setConnected(true);
+      if (hadConnectedRef.current) {
+        setRemoteCursors({});
+        setRemoteInterims({});
+        if (handRaisedRef.current) {
+          s.emit('media:state', { handRaised: true });
+        }
+        hydrateRoomState({ isReconnect: true });
+        pushToast('網路已恢復，已自動重新同步會議進度與語音連線。', 'success');
+      } else {
+        hadConnectedRef.current = true;
+      }
+    });
+    s.on('disconnect', () => {
+      setConnected(false);
+      setRemoteCursors({});
+      setRemoteInterims({});
+    });
     s.on('connect_error', (err) => {
       if (err.message === 'KICKED') {
         leaveOnceWithAlert('您已被主持人移出此會議室。');
@@ -416,7 +482,7 @@ export default function MeetingRoom({ session, onLeave }) {
     return () => {
       s.disconnect();
     };
-  }, [token, onLeave, leaveOnceWithAlert, pushToast]);
+  }, [token, onLeave, leaveOnceWithAlert, pushToast, hydrateRoomState]);
 
   const handleToggleHand = useCallback(() => {
     setHandRaised((prev) => {
@@ -528,6 +594,17 @@ export default function MeetingRoom({ session, onLeave }) {
         }
       : null;
 
+  const remotePeers = participants.filter((p) => p.socketId && p.socketId !== socket?.id);
+  const connectedPeerCount = remotePeers.filter(
+    (p) => webrtc.peerStates[p.socketId] === 'connected',
+  ).length;
+  const failedPeerCount = remotePeers.filter(
+    (p) => webrtc.peerStates[p.socketId] === 'failed',
+  ).length;
+  const reconnectingPeerCount = remotePeers.filter(
+    (p) => webrtc.peerStates[p.socketId] === 'reconnecting',
+  ).length;
+
   return (
     <div className="room-shell">
       {/* Top Bar */}
@@ -553,7 +630,7 @@ export default function MeetingRoom({ session, onLeave }) {
             className={`badge ${connected ? 'badge-accent' : 'badge-amber'}`}
             style={{ fontSize: 11.5 }}
           >
-            {connected ? '即時同步中' : '連線中...'}
+            {connected ? '即時同步中' : '重新連線中...'}
           </span>
         </div>
 
@@ -635,6 +712,13 @@ export default function MeetingRoom({ session, onLeave }) {
         onAutoplayBlocked={setAutoplayBlocked}
       />
 
+      {showDisconnectBanner && !connected && (
+        <div className="reconnecting-banner" role="status" aria-live="polite">
+          <WifiOff size={15} />
+          <span>網路暫時中斷，正在自動重新連線並同步最新會議進度與語音...</span>
+        </div>
+      )}
+
       {autoplayBlocked && (
         <div
           className="audio-unlock-banner"
@@ -660,6 +744,8 @@ export default function MeetingRoom({ session, onLeave }) {
               isHost={me.role === 'host'}
               onMuteParticipant={handleMuteParticipant}
               onKickParticipant={handleKickParticipant}
+              peerStates={webrtc.peerStates}
+              onReconnectPeer={webrtc.reconnectPeer}
               localStream={webrtc.localStream}
               remoteStreams={webrtc.remoteStreams}
             />
@@ -720,10 +806,21 @@ export default function MeetingRoom({ session, onLeave }) {
                 id="btn-audio-settings"
                 type="button"
                 className={`dock-btn ${speakerGain > 1 ? 'active' : ''}`}
+                style={
+                  failedPeerCount > 0 && speakerGain <= 1
+                    ? { borderColor: 'var(--danger)', color: 'var(--danger)' }
+                    : undefined
+                }
                 onClick={() => setAudioMenuOpen((v) => !v)}
-                title="調整對方人聲放大音量（最高 250%）與切換麥克風輸入裝置"
+                title="調整對方人聲放大音量（最高 250%）、切換麥克風與檢視語音連線狀態"
               >
-                {speakerGain === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                {failedPeerCount > 0 ? (
+                  <WifiOff size={16} />
+                ) : speakerGain === 0 ? (
+                  <VolumeX size={16} />
+                ) : (
+                  <Volume2 size={16} />
+                )}
                 聲音 {Math.round(speakerGain * 100)}%
               </button>
 
@@ -793,18 +890,48 @@ export default function MeetingRoom({ session, onLeave }) {
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ width: '100%', justifyContent: 'center', fontSize: 12 }}
-                    onClick={() => {
-                      setAudioUnlockSignal((n) => n + 1);
-                      setAutoplayBlocked(false);
-                      pushToast('已重新喚醒所有與會者語音播放。', 'success');
-                    }}
-                  >
-                    <Volume2 size={13} /> 聽不到聲音？點此重新喚醒播放
-                  </button>
+                  {remotePeers.length > 0 && (
+                    <div className={`audio-conn-box ${failedPeerCount > 0 ? 'warn' : ''}`}>
+                      <div>
+                        <strong>語音連線狀態：</strong>
+                        已連線 {connectedPeerCount}/{remotePeers.length} 人
+                        {reconnectingPeerCount > 0 ? `（${reconnectingPeerCount} 人重連中）` : ''}
+                        {webrtc.hasTurn ? ' · TURN 中繼已啟用' : ''}
+                      </div>
+                      {failedPeerCount > 0 && (
+                        <div style={{ marginTop: 3 }}>
+                          有 {failedPeerCount} 位成員語音通道受阻，可點下方重連；若在公司防火牆內，建議設定免費 Cloudflare TURN 中繼。
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ flex: 1, justifyContent: 'center', fontSize: 12 }}
+                      onClick={() => {
+                        setAudioUnlockSignal((n) => n + 1);
+                        setAutoplayBlocked(false);
+                        pushToast('已重新喚醒所有與會者語音播放。', 'success');
+                      }}
+                    >
+                      <Volume2 size={13} /> 喚醒播放
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-soft"
+                      style={{ flex: 1, justifyContent: 'center', fontSize: 12 }}
+                      onClick={() => {
+                        setAudioUnlockSignal((n) => n + 1);
+                        setAutoplayBlocked(false);
+                        webrtc.reconnectAllPeers();
+                      }}
+                    >
+                      <RefreshCw size={13} /> 重連語音
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

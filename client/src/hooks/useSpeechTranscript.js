@@ -13,6 +13,8 @@ export function useSpeechTranscript({ socket, onToast }) {
   const recognitionRef = useRef(null);
   const shouldKeepListeningRef = useRef(false);
   const langRef = useRef(lang);
+  const restartTimerRef = useRef(null);
+  const consecutiveErrorsRef = useRef(0);
 
   useEffect(() => {
     langRef.current = lang;
@@ -28,6 +30,7 @@ export function useSpeechTranscript({ socket, onToast }) {
     }
     if (shouldKeepListeningRef.current) return true;
 
+    consecutiveErrorsRef.current = 0;
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     const recognition = new SpeechRecognition();
     recognition.continuous = true;
@@ -35,6 +38,7 @@ export function useSpeechTranscript({ socket, onToast }) {
     recognition.lang = langRef.current;
 
     recognition.onresult = (event) => {
+      consecutiveErrorsRef.current = 0;
       let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const res = event.results[i];
@@ -62,6 +66,15 @@ export function useSpeechTranscript({ socket, onToast }) {
         shouldKeepListeningRef.current = false;
         setListening(false);
         onToast?.('麥克風語音辨識權限被拒絕，請於瀏覽器網址列允許麥克風權限。', 'error');
+        return;
+      }
+      if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        consecutiveErrorsRef.current += 1;
+        if (consecutiveErrorsRef.current >= 5) {
+          shouldKeepListeningRef.current = false;
+          setListening(false);
+          onToast?.('即時語音辨識連續異常已自動暫停，稍後可再手動開啟。', 'error');
+        }
       }
     };
 
@@ -69,13 +82,17 @@ export function useSpeechTranscript({ socket, onToast }) {
       setLocalInterim('');
       socket?.emit('transcript:interim', { text: '' });
       if (shouldKeepListeningRef.current) {
-        try {
-          recognition.lang = langRef.current;
-          recognition.start();
-        } catch {
-          shouldKeepListeningRef.current = false;
-          setListening(false);
-        }
+        if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = window.setTimeout(() => {
+          if (!shouldKeepListeningRef.current) return;
+          try {
+            recognition.lang = langRef.current;
+            recognition.start();
+          } catch {
+            shouldKeepListeningRef.current = false;
+            setListening(false);
+          }
+        }, 400);
       } else {
         setListening(false);
       }
@@ -97,6 +114,10 @@ export function useSpeechTranscript({ socket, onToast }) {
 
   const stopListening = useCallback(() => {
     shouldKeepListeningRef.current = false;
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
     setListening(false);
     setLocalInterim('');
     socket?.emit('transcript:interim', { text: '' });
@@ -132,6 +153,10 @@ export function useSpeechTranscript({ socket, onToast }) {
   useEffect(() => {
     return () => {
       shouldKeepListeningRef.current = false;
+      if (restartTimerRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();

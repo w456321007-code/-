@@ -1,13 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
-import { Hand, Maximize2, Mic, MicOff, MonitorUp, UserX, VideoOff, X } from 'lucide-react';
+import {
+  Hand,
+  Maximize2,
+  Mic,
+  MicOff,
+  MonitorUp,
+  RefreshCw,
+  UserX,
+  VideoOff,
+  WifiOff,
+  X,
+} from 'lucide-react';
 
 function MediaTile({
   participant,
   stream,
   isLocal,
+  peerState,
   canModerate,
   onMute,
   onKick,
+  onReconnect,
   onSpotlight,
 }) {
   const videoRef = useRef(null);
@@ -31,6 +44,7 @@ function MediaTile({
   }, [stream, hasVideo]);
 
   const initials = (participant.name || '?').slice(0, 2);
+  const showConnBadge = !isLocal && (peerState === 'reconnecting' || peerState === 'failed');
 
   return (
     <div
@@ -38,8 +52,8 @@ function MediaTile({
         participant.handRaised ? 'hand-raised' : ''
       }`}
     >
-      {/* Top-left badges: hand raised / screen sharing */}
-      {(participant.handRaised || participant.screenOn) && (
+      {/* Top-left badges: hand raised / screen sharing / connection recovery */}
+      {(participant.handRaised || participant.screenOn || showConnBadge) && (
         <div className="tile-top-badges">
           {participant.handRaised && (
             <span className="tile-badge tile-badge-hand" title="舉手請求發言">
@@ -50,6 +64,24 @@ function MediaTile({
             <span className="tile-badge tile-badge-screen" title="正在分享螢幕">
               <MonitorUp size={11} /> 螢幕
             </span>
+          )}
+          {!isLocal && peerState === 'reconnecting' && (
+            <span className="tile-badge tile-badge-reconnecting" title="正在自動重新建立語音／視訊連線">
+              <RefreshCw size={10} className="spin" /> 重連中
+            </span>
+          )}
+          {!isLocal && peerState === 'failed' && (
+            <button
+              type="button"
+              className="tile-badge tile-badge-failed"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReconnect?.(participant.socketId);
+              }}
+              title="與此成員的語音連線受阻（可能是防火牆或瞬斷），點擊重新連線"
+            >
+              <WifiOff size={10} /> 重試語音
+            </button>
           )}
         </div>
       )}
@@ -184,6 +216,8 @@ export default function VideoStrip({
   isHost = false,
   onMuteParticipant,
   onKickParticipant,
+  peerStates = {},
+  onReconnectPeer,
   localStream,
   remoteStreams,
 }) {
@@ -213,9 +247,11 @@ export default function VideoStrip({
               participant={p}
               stream={stream}
               isLocal={isLocal}
+              peerState={peerStates[p.socketId]}
               canModerate={canModerate}
               onMute={onMuteParticipant}
               onKick={onKickParticipant}
+              onReconnect={onReconnectPeer}
               onSpotlight={() => setSpotlightSocketId(p.socketId)}
             />
           );

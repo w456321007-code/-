@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 import Lobby from './components/Lobby.jsx';
 import { loadSession, saveSession } from './utils/api.js';
 
@@ -49,25 +50,31 @@ export default function App() {
 
   if (session?.token && session?.room?.code) {
     return (
-      <Suspense
-        fallback={
-          <div
-            style={{
-              height: '100vh',
-              display: 'grid',
-              placeItems: 'center',
-              color: 'var(--ink-secondary)',
-              fontSize: 14,
-            }}
-          >
-            正在載入會議同步室...
-          </div>
-        }
-      >
-        <MeetingRoom session={session} onLeave={handleLeaveRoom} />
-      </Suspense>
+      <ErrorBoundary>
+        <Suspense
+          fallback={
+            <div
+              style={{
+                height: '100vh',
+                display: 'grid',
+                placeItems: 'center',
+                color: 'var(--ink-secondary)',
+                fontSize: 14,
+              }}
+            >
+              正在載入會議同步室...
+            </div>
+          }
+        >
+          <MeetingRoom session={session} onLeave={handleLeaveRoom} />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
-  return <Lobby initialRoomCode={inviteCode} onEnterRoom={handleEnterRoom} />;
+  return (
+    <ErrorBoundary>
+      <Lobby initialRoomCode={inviteCode} onEnterRoom={handleEnterRoom} />
+    </ErrorBoundary>
+  );
 }
